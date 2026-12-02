@@ -20,18 +20,17 @@ INTERFACE_SCHEMA = object_schema(
 class PlanTask:
     spec = ToolSpec(
         "task_plan",
-        "Plan bounded implementation increments for a multi-part deliverable. Specify file responsibilities, "
-        "shared interfaces (exports, arguments/returns, units, ownership and callers), dependencies, "
-        "focused verification and each increment's concrete deliverable. The first increment is a "
-        "minimal runnable core, followed by separate content/assets/polish work. Do not assign the whole "
-        "application to one child. Dependent increments may edit the same file. "
+        "Plan separate implementation deliverables for separable work. Split by responsibility where possible "
+        "(e.g. rules, persistence/transfer and UI); a test-only task is not an implementation deliverable. "
+        "Keep each assignment bounded with owned files, actual dependencies and a concrete output. "
+        "Use contracts for shared interfaces and name who implements the entry point. "
+        "Copy exact user-specified control names into the UI task as accessible labels, not placeholders. "
         "Optional task tools selects execution capabilities; null/omitted defaults to file/document tools, "
         "and an empty list selects none. history_read/task_checkpoint are always included. "
         "Add browser/MCP tools explicitly when needed. "
-        "Identify interface providers/consumers and the owner of shared entry-point integration; "
-        "prefer separate module files to repeated edits of the shared entry point. "
         "Optional contracts declares named provider/consumer interfaces without changing dependencies. "
-        "Parent integrates/tests/delivers the complete project. Replacing a plan preserves older versions.",
+        "Plan children for concrete implementation outputs. The parent assembles, checks, and delivers; "
+        "leave check-only children out unless requested. Replacing a plan preserves older versions.",
         object_schema(
             {
                 "interfaces": {"type": "string"},

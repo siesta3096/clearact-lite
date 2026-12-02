@@ -11,7 +11,7 @@ from test_long_work import PLAN
 from clearact_lite.bootstrap import build_application
 from clearact_lite.context.compaction import memory_index
 from clearact_lite.core.contracts import Message, RecoveryState, ToolCall, ToolResult, ToolSpec, validate_messages
-from clearact_lite.runtime.reliability import state_from_events
+from clearact_lite.runtime.reliability import observation_hash, state_from_events
 from clearact_lite.settings import Settings
 
 
@@ -283,6 +283,154 @@ def test_successful_checks_with_varying_arguments_cannot_loop_on_same_evidence(t
         assert any(e.kind == "reliability.diagnosing" for e in events)
         validate_messages([Message.from_dict(e.payload) for e in events if e.kind == "message"])
         assert state_from_events(events).paused
+    finally:
+        app.close()
+
+
+def browser_receipt(document, **result):
+    return json.dumps(
+        {
+            "ready": True,
+            "url": "http://localhost/form",
+            "viewport": {"width": 1000, "height": 800},
+            "diagnostics": {
+                "session_id": "same-session",
+                "document_id": document,
+                "document_ready_state": "complete",
+                "errors": [
+                    {
+                        "kind": "pageerror",
+                        "message": "Example error",
+                        "document_id": document,
+                        "event_id": document + 400,
+                        "sequence": document + 20,
+                    }
+                ],
+            },
+            **result,
+        }
+    )
+
+
+def test_reload_click_read_and_restore_loop_stops_and_keeps_original_receipts(tmp_path):
+    class Browser:
+        spec = ToolSpec("browser_action", "browser fixture", {"type": "object"})
+        document = 0
+        returned = False
+
+        async def execute(self, arguments, context):
+            action = arguments.get("action")
+            if action == "reload":
+                self.document += 1
+            elif action == "click":
+                self.returned = True
+            elif action == "evaluate":
+                self.returned = False
+                return ToolResult(browser_receipt(self.document, evaluation="reset"))
+            else:
+                return ToolResult(browser_receipt(self.document, text=str(self.returned)))
+            return ToolResult(browser_receipt(self.document))
+
+    class Read:
+        spec = ToolSpec("browser_read", "browser fixture", {"type": "object"})
+
+        async def execute(self, arguments, context):
+            return await browser.execute(arguments, context)
+
+    browser = Browser()
+    calls = [
+        ToolCall(f"{i}-{action}", "browser_action" if action != "read" else "browser_read", args)
+        for i in range(8)
+        for action, args in (
+            ("reload", {"action": "reload"}),
+            ("click", {"action": "click", "target": "#return"}),
+            ("read", {}),
+            ("evaluate", {"action": "evaluate", "value": "resetLoan()"}),
+        )
+    ]
+    app = build_application(Settings(tmp_path), ScriptedProvider([reply(calls=[c]) for c in calls]))
+    app.runner.registry.tools.update(browser_action=browser, browser_read=Read())
+    try:
+        result = asyncio.run(app.run("check return"))
+        events = app.events(result.branch_id)
+        assert result.status == "stopped" and browser.document == 5
+        assert state_from_events(events).paused
+        assert sum(e.kind == "reliability.diagnosing" for e in events) == 2
+        receipts = [json.loads(e.payload["content"]) for e in events if e.kind == "tool.returned"]
+        assert {r["diagnostics"]["document_id"] for r in receipts} == {1, 2, 3, 4, 5}
+        assert receipts[-1]["diagnostics"]["errors"][0]["event_id"] == 405
+    finally:
+        app.close()
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("evaluation", {"returned": False}),
+        ("text", "Changed outcome"),
+        ("elements", [{"ref": "e1", "value": "changed"}]),
+        ("url", "http://localhost/other"),
+        ("viewport", {"width": 320, "height": 800}),
+        ("diagnostics", {"errors": [{"kind": "pageerror", "message": "Different error"}]}),
+    ],
+)
+def test_browser_evidence_retains_task_state(field, value):
+    state = {"evaluation": {"returned": True}, "text": "Returned", "elements": [{"ref": "e1", "value": "done"}]}
+    before = observation_hash("browser_action", browser_receipt(1, **state))
+    assert observation_hash("browser_action", browser_receipt(2, **state)) == before
+    assert observation_hash("browser_action", browser_receipt(2, **{**state, field: value})) != before
+
+
+def test_checkpoint_cannot_resolve_with_a_new_document_for_the_same_browser_evidence(tmp_path):
+    class Provider:
+        calls = 0
+
+        async def complete(self, messages, tools, on_delta):
+            self.calls += 1
+            if self.calls == 6:
+                receipt_id = int(messages[-1].content.split("event_id=")[1].split(";")[0])
+                return reply(
+                    calls=[
+                        ToolCall(
+                            "save",
+                            "task_checkpoint",
+                            {
+                                "state": "still unchanged",
+                                "next_steps": "deliver",
+                                "resolved": True,
+                                "changed_method": "reloaded",
+                                "evidence_event_ids": [receipt_id],
+                            },
+                        )
+                    ]
+                )
+            return reply(
+                calls=[
+                    ToolCall(
+                        str(self.calls),
+                        "browser_action",
+                        {
+                            "action": "evaluate",
+                            "value": "readState()",
+                        },
+                    )
+                ]
+            )
+
+    class Browser:
+        spec = ToolSpec("browser_action", "browser fixture", {"type": "object"})
+        calls = 0
+
+        async def execute(self, arguments, context):
+            self.calls += 1
+            return ToolResult(browser_receipt(self.calls, evaluation="unchanged"))
+
+    app = build_application(Settings(tmp_path), Provider())
+    app.runner.registry.tools["browser_action"] = Browser()
+    try:
+        result = asyncio.run(app.run("check current state"))
+        assert result.status == "stopped" and result.model_calls == 7
+        assert not any(e.kind == "reliability.resolved" for e in app.events(result.branch_id))
     finally:
         app.close()
 

@@ -5,13 +5,34 @@ import json
 import time
 from dataclasses import asdict, replace
 
-from clearact_lite.core.contracts import RecoveryState, ToolResult
+from clearact_lite.core.contracts import RecoveryState, ToolCall, ToolResult
 from clearact_lite.core.errors import RecoveryExhausted
 
 
 def state_from_events(events):
     states = [e for e in events if e.kind == "reliability.updated"]
     return RecoveryState.from_dict(states[-1].payload) if states else RecoveryState()
+
+
+def observation_hash(name, content):
+    """Compare browser evidence without navigation and error journal coordinates."""
+    if name in {"browser_read", "browser_action"}:
+        try:
+            receipt = json.loads(content)
+        except ValueError:
+            receipt = None
+        if isinstance(receipt, dict) and (name == "browser_read" or "evaluation" in receipt):
+            diagnostics = receipt.get("diagnostics")
+            if isinstance(diagnostics, dict):
+                diagnostics.pop("document_id", None)
+                errors = diagnostics.get("errors")
+                if isinstance(errors, list):
+                    for error in errors:
+                        if isinstance(error, dict):
+                            for key in ("document_id", "sequence", "event_id"):
+                                error.pop(key, None)
+                content = json.dumps(receipt, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(content.encode()).hexdigest()
 
 
 class Recovery:
@@ -68,6 +89,11 @@ class Recovery:
         return hashlib.sha256(
             json.dumps([call.name, call.arguments], ensure_ascii=False, sort_keys=True).encode("utf-8")
         ).hexdigest()
+
+    def observation_key(self, call):
+        if call.name == "browser_action" and call.arguments.get("action") == "evaluate":
+            return "browser_evaluate"
+        return self.signature(call)
 
     def version(self, call, *, include_browser=True):
         # Content hashes, never mtimes. External state is deliberately not claimed to be fully known.
@@ -172,9 +198,14 @@ class Recovery:
                 default=self.state.started_event_id or result_event_id,
             )
             stale_hashes = {
-                item["result_hash"]
-                for item in self.state.observations.values()
+                (key, item["result_hash"])
+                for key, item in self.state.observations.items()
                 if item["count"] >= self.settings.unchanged_result_limit
+            }
+            calls = {
+                e.payload["call_id"]: ToolCall(e.payload["call_id"], e.payload["name"], e.payload["arguments"])
+                for e in events
+                if e.kind == "tool.started"
             }
             valid = [
                 e.id
@@ -184,7 +215,11 @@ class Recovery:
                 and e.kind == "tool.returned"
                 and not e.payload.get("is_error")
                 and e.payload.get("executed", True)
-                and hashlib.sha256(e.payload.get("content", "").encode()).hexdigest() not in stale_hashes
+                and (
+                    (source := calls.get(e.payload["call_id"])) is None
+                    or (self.observation_key(source), observation_hash(source.name, e.payload["content"]))
+                    not in stale_hashes
+                )
             ]
             if valid and call.arguments.get("changed_method"):
                 self.resolve("Model reported recovery with tool evidence; not independent acceptance", valid)
@@ -207,8 +242,8 @@ class Recovery:
         }:
             return None
         # Pagination and distinct files have distinct keys. Browser code may vary while reporting the same evidence.
-        key = "browser_evaluate" if browser_eval else self.signature(call)
-        result_hash = hashlib.sha256(result.content.encode()).hexdigest()
+        key = self.observation_key(call)
+        result_hash = observation_hash(call.name, result.content)
         version = self.version(call, include_browser=False)
         previous = self.state.observations.get(key, {})
         same = previous.get("result_hash") == result_hash and previous.get("version") == version

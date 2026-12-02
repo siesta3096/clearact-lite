@@ -17,7 +17,7 @@
 | providers | 本地兼容HTTP/SSE模型，单次请求由messages决定；保持已加载模型 |
 | tools | 原十一项＋file_edit/task_plan/agent_task/task_checkpoint，共十五项；统一Schema与ToolResult |
 | integrations | 懒启动真实Playwright与MCP；共享会话，页面创建即被动捕获原始错误，动作与诊断留原始分支 |
-| tools.desktop | Windows 可选桌面工具，枚举窗口、保存主屏截图并发送键鼠输入，复用工具回执 |
+| tools.desktop | Windows 可选桌面工具，枚举窗口、保存主屏截图；键盘输入比对前台窗口 ID，回执记录系统接受的事件数 |
 | storage | 完整SQLite消息/分支、写前快照、版本核对、字节/文本尾部、附件与写锁 |
 | gateway / web / cli | HTTP v1/SSE；参数控件、压缩/子代理/续跑阶段、子记录下载和父子修改恢复 |
 | development | 与Agent本体分开；测试、失败、用量、图、完整职责树及授权实施方案 |
@@ -72,6 +72,10 @@ clearact-lite/
 │   ├── docs/
 │   │   ├── changes/
 │   │   │   ├── 2026-11-19-desktop.md                                                                  Windows 桌面原型、操作流程和验证边界
+│   │   │   ├── 2026-12-01-desktop-repair.md                                                           Windows 键盘修复、操作流程和实测
+│   │   │   ├── 2026-12-01-reliability-audit.md                                                        全功能验收清单及修复前失败现场
+│   │   │   ├── 2026-12-02-decomposition-strategy.md                                                  实现分工与整合提示调整及借阅台对照验收
+│   │   │   ├── 2026-12-03-browser-evidence.md                                                        浏览器稳定证据比较、止损和原始回执回放
 │   │   │   ├── 2026-10-22-capabilities-tree.txt                                                             本轮完整逐文件职责树快照
 │   │   │   ├── 2026-10-22-capabilities.md                                                                   本轮解释图、实际验证、用量与未通过项
 │   │   │   ├── 2026-10-22-foundation-tree.txt                                                               基础版完整文件树（历史）
@@ -128,6 +132,7 @@ clearact-lite/
 │   │   ├── test_capabilities.py                                                                             真实三种 MCP/Edge、上传、文档和二进制恢复测试
 │   │   ├── test_context_budget.py                                                                           容量估算、工作集保留、依赖交接与恢复行为测试
 │   │   ├── test_contract_boundary.py                                                                        依赖方向、统一数据序列化与版本测试
+│   │   ├── test_desktop.py                                                                                  桌面键盘参数和 Shift 符号回归
 │   │   ├── test_evaluation_harness.py                                                                       开发侧人工停止观察器回归，真实取消接口与结果落盘，不调用模型
 │   │   ├── test_foundation.py                                                                               运行、分支、快照、恢复、停止与模型协议测试
 │   │   ├── test_gateway.py                                                                                  本机 HTTP、设置脱敏、停止、恢复与下载测试
@@ -155,7 +160,7 @@ clearact-lite/
 │       ├── integrations/
 │       │   ├── __init__.py                                                                                  clearact_lite包边界
 │       │   ├── browser.py                                                                                   浏览器打开/读取/操作三个统一工具及 Schema
-│       │   ├── desktop.py   Windows 可选窗口枚举、截图和键鼠工具
+│       │   ├── desktop.py   Windows 可选窗口枚举、截图、鼠标和前台窗口键盘输入
 │       │   ├── browser_diagnostics.py                                                                       被动收集原始脚本/console/资源/HTTP错误；独立文档记录与有界模型回执，无重试
 │       │   ├── config.py                                                                                    三种 MCP 传输配置归一化、校验、私密值保留
 │       │   └── mcp.py                                                                                       服务/工具发现与调用两个统一工具，依赖 MCPPort
@@ -166,7 +171,7 @@ clearact-lite/
 │       │   ├── __init__.py                                                                                  clearact_lite包边界
 │       │   ├── delegation.py                                                                                模型计划、串行独立子分支、基础交接工具及实际集合、接口/版本/原文交接
 │       │   ├── reliability.py                                                                               统一重复错误及成功检查停滞的有界诊断、原始证据与恢复；不调用模型
-│       │   └── runner.py                                                                                    主子统一模型工具循环、容量续跑、执行记录及有界失败诊断与断点停止
+│       │   └── runner.py                                                                                    主子统一循环、分工与整合提示、容量续跑和断点停止
 │       ├── storage/
 │       │   ├── __init__.py                                                                                  clearact_lite包边界
 │       │   ├── lease.py                                                                                     操作系统工作区写锁
@@ -181,7 +186,7 @@ clearact-lite/
 │       │   ├── history.py                                                                                   按字符读取本分支、委派子分支及显式交接来源的完整原文
 │       │   ├── mcp.py                                                                                       服务/工具发现与调用两个统一工具，依赖 MCPPort
 │       │   ├── registry.py                                                                                  统一工具注册、Schema 校验和异步资源释放
-│       │   └── tasks.py                                                                                     计划/委派/断点工具和统一接口Schema，执行工具选择与整合负责人说明
+│       │   └── tasks.py                                                                                     计划/委派/断点工具和统一接口Schema，职责边界、文件所有权和交接说明
 │       ├── web/
 │       │   ├── app.js                                                                                       HTTP/SSE、压缩/续跑/子代理阶段、子修改与记录下载
 │       │   ├── capabilities.js                                                                              上传/拖放/粘贴、MCP 编辑连接和共享浏览器操作
