@@ -170,6 +170,15 @@ async def verify_scripted(root: Path, browser):
             await changes.nth(1).locator("summary").click()
             await expect(changes.nth(1).locator("pre")).to_contain_text("初始内容")
             await page.screenshot(path=str(root / "desktop-changes.png"))
+            topic = page.locator(".topic.active")
+            original_branch = await topic.get_attribute("data-branch-id")
+            await page.locator("#new-topic").click()
+            await expect(page.locator("#welcome")).to_be_visible()
+            await expect(page.locator("#inspector")).to_be_visible()
+            old_controls = page.locator(".restore-button, #action-records details, #messages article, .delivery")
+            await expect(old_controls).to_have_count(0)
+            await page.locator(f'[data-branch-id="{original_branch}"]').click()
+            await changes.nth(1).locator("summary").click()
             await changes.nth(1).locator(".restore-button").click()
             await expect(page.locator("#notice")).to_contain_text("已恢复文件")
             assert (workspace / "result.txt").read_text(encoding="utf-8") == "初始内容"
@@ -177,6 +186,32 @@ async def verify_scripted(root: Path, browser):
             await page.locator("#fork-topic").click()
             await expect(page.locator("#topic-count")).to_have_text("2")
             await expect(page.locator("#topic-subtitle")).to_contain_text("历史分支")
+            await expect(page.locator(".restore-button").first).to_be_attached()
+            report_url = f"{server.url}/api/branches/{original_branch}"
+            pending_report = asyncio.get_running_loop().create_future()
+            release_report = asyncio.Event()
+
+            async def delay_report(route):
+                if not pending_report.done():
+                    pending_report.set_result(True)
+                await release_report.wait()
+                await route.continue_()
+
+            await page.route(report_url, delay_report)
+            try:
+                await page.locator(f'[data-branch-id="{original_branch}"]').click()
+                await asyncio.wait_for(pending_report, 5)
+                await expect(page.locator(".restore-button, #messages article, .delivery")).to_have_count(0)
+                await page.locator("#new-topic").click()
+                async with page.expect_event("requestfinished", predicate=lambda request: request.url == report_url):
+                    release_report.set()
+                await expect(page.locator("#welcome")).to_be_visible()
+                await expect(page.locator(".restore-button, #action-records details")).to_have_count(0)
+                assert (workspace / "result.txt").read_text(encoding="utf-8") == "初始内容"
+            finally:
+                release_report.set()
+                await page.unroute(report_url, delay_report)
+            result["checks"].append("topic_switch_clears_actions_and_ignores_late_report")
             await page.reload()
             await expect(page.locator("#topic-count")).to_have_text("2")
             result["checks"].append("fork_and_reload_history")

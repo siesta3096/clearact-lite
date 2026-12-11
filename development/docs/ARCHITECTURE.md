@@ -75,6 +75,7 @@ clearact-lite/
 │   │   │   ├── 2026-12-01-desktop-repair.md                                                           Windows 键盘修复、操作流程和实测
 │   │   │   ├── 2026-12-01-reliability-audit.md                                                        全功能验收清单及修复前失败现场
 │   │   │   ├── 2026-12-02-decomposition-strategy.md                                                  实现分工与整合提示调整及借阅台对照验收
+│   │   │   ├── 2026-12-11-topic-switch.md                                                             切换话题时的文件恢复控件、旧响应与 Edge 验收
 │   │   │   ├── 2026-12-03-browser-evidence.md                                                        浏览器稳定证据比较、止损和原始回执回放
 │   │   │   ├── 2026-10-22-capabilities-tree.txt                                                             本轮完整逐文件职责树快照
 │   │   │   ├── 2026-10-22-capabilities.md                                                                   本轮解释图、实际验证、用量与未通过项
@@ -188,7 +189,7 @@ clearact-lite/
 │       │   ├── registry.py                                                                                  统一工具注册、Schema 校验和异步资源释放
 │       │   └── tasks.py                                                                                     计划/委派/断点工具和统一接口Schema，职责边界、文件所有权和交接说明
 │       ├── web/
-│       │   ├── app.js                                                                                       HTTP/SSE、压缩/续跑/子代理阶段、子修改与记录下载
+│       │   ├── app.js                                                                                       HTTP/SSE、话题视图切换、压缩/续跑/子代理阶段、子修改与记录下载
 │       │   ├── capabilities.js                                                                              上传/拖放/粘贴、MCP 编辑连接和共享浏览器操作
 │       │   ├── index.html                                                                                   工作台、MCP/浏览器/附件及长任务参数控件
 │       │   └── style.css                                                                                    响应式浅色/深色界面、附件和侧栏布局

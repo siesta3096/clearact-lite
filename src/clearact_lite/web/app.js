@@ -2,7 +2,7 @@
 
 const $ = (selector) => document.querySelector(selector);
 const token = $('meta[name="clearact-token"]').content;
-const ui = { state: null, branch: null, report: null, stream: null, refresh: null, busy: false, attachments: [], uploading: false };
+const ui = { state: null, branch: null, topicRevision: 0, stream: null, refresh: null, busy: false, attachments: [], uploading: false };
 const statuses = { ready: "待开始", finished: "本轮已结束", stopped: "已停止", failed: "运行失败", interrupted: "记录中断", context_limit: "上下文已达上限", output_limit: "输出已达上限" };
 const toolNames = { file_read: "读取文件", file_write: "写入文件", file_list: "浏览文件夹", document_read: "读取文档", history_read: "读取历史", artifact_register: "登记交付", browser_open: "打开浏览器", browser_read: "读取网页", browser_action: "操作浏览器", mcp_list_tools: "发现 MCP 工具", mcp_call_tool: "调用 MCP 工具" };
 Object.assign(toolNames, { file_edit: "分段编辑文件", task_plan: "保存文件计划", agent_task: "运行子代理", task_checkpoint: "保存工作断点" });
@@ -82,12 +82,12 @@ function renderTopics() {
 async function refreshState() {
   const previousWorkspace = ui.state?.settings.workspace;
   ui.state = await api("/api/state");
-  if (previousWorkspace && previousWorkspace !== ui.state.settings.workspace) {
-    ui.branch = null;
+  const workspaceChanged = previousWorkspace && previousWorkspace !== ui.state.settings.workspace;
+  if (workspaceChanged) {
     ui.attachments = [];
     if (typeof renderAttachments === "function") renderAttachments();
   }
-  if (ui.branch && !ui.state.branches.some((b) => b.id === ui.branch)) ui.branch = null;
+  if (workspaceChanged || (ui.branch && !ui.state.branches.some((b) => b.id === ui.branch))) newTopic();
   const settings = ui.state.settings;
   $("#workspace-short").textContent = settings.workspace.split(/[\\/]/).filter(Boolean).pop() || settings.workspace;
   $("#workspace-trigger").title = settings.workspace;
@@ -268,11 +268,11 @@ function renderRecords(report) {
 async function loadReport() {
   const selected = ui.branch;
   if (!selected) return;
+  const revision = ui.topicRevision;
   const report = await api(`/api/branches/${selected}`);
-  if (selected !== ui.branch) return;
+  if (revision !== ui.topicRevision) return;
   const area = $(".content-area");
   const follow = area.scrollHeight - area.scrollTop - area.clientHeight < 140;
-  ui.report = report;
   $("#welcome").classList.add("hidden");
   $("#conversation").classList.remove("hidden");
   renderMessages(report);
@@ -288,32 +288,34 @@ async function loadReport() {
   if (follow) area.scrollTop = area.scrollHeight;
 }
 
-async function selectBranch(branch) {
+function switchTopicView(branch) {
   ui.branch = branch;
-  ui.report = null;
+  ui.topicRevision++;
+  for (const id of ["messages", "deliveries", "run-summary"]) $("#" + id).replaceChildren();
+  $("#conversation").classList.add("hidden");
+  $("#welcome").classList.toggle("hidden", Boolean(branch));
+  renderRecords({ events: [] });
   $("#live-output").textContent = "";
   $("#live-message").classList.add("hidden");
   $("#sidebar").classList.remove("open");
   notice();
+  renderTopics();
+  setButtons();
+}
+
+async function selectBranch(branch) {
+  switchTopicView(branch);
   const info = ui.state.branches.find((b) => b.id === branch);
   $("#topic-title").textContent = info?.title || "新话题";
   $("#topic-subtitle").textContent = info?.parent_id ? "历史分支 · 工作文件使用当前内容" : "所有消息与工具动作保存在本机";
-  renderTopics();
   await loadReport();
   $(".content-area").scrollTop = $(".content-area").scrollHeight;
 }
 
 function newTopic() {
-  ui.branch = null;
-  ui.report = null;
-  $("#welcome").classList.remove("hidden");
-  $("#conversation").classList.add("hidden");
+  switchTopicView(null);
   $("#topic-title").textContent = "新建话题";
   $("#topic-subtitle").textContent = "把想法变成看得见的成果";
-  $("#sidebar").classList.remove("open");
-  renderTopics();
-  notice();
-  setButtons();
   $("#goal").focus();
 }
 
