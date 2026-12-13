@@ -83,6 +83,7 @@ RecoveryState 的观察 result_hash 用于技术止损。浏览器读取和求�
 | `artifact(branch_id, event_id)` | 登记交付事件 ID | 文件名和原始字节；拒绝下载未登记或内容已变的文件 |
 | `restore(branch_id, change_event)` | `file.written` 事件 ID | 显式恢复单文件；内容冲突则拒绝；保留旧历史 |
 | `report(branch_id)` | 分支 ID | 版本化字典：运行结果、登记产物和全部事件 |
+| `branch_updates(branch_id, after_event)` | 分支 ID、上一次返回的游标，首读用 0 | `BranchUpdates`：当前分支可见事件及所委派子代理的文件写入和恢复 |
 | `upload(name, content)` | 文件名、原始 bytes | 附件元信息；保存原始 blob、工作副本和哈希，运行中拒绝 |
 | `await browser_state/control/image(...)` | 控制参数及可选分支 | 状态、操作结果或 JPEG；与模型共享 BrowserPort，手动动作留痕 |
 | `mcp_status()` / `await mcp_connect(...)` | 可选服务名和断开标志 | 脱敏配置、连接状态；不改变运行策略 |
@@ -106,8 +107,19 @@ RecoveryState 的观察 result_hash 用于技术止损。浏览器读取和求�
 | `ModelReply` | assistant 消息、finish_reason、Usage、原始响应 |
 | `Usage` | input_tokens/output_tokens；未上报为 null |
 | `Event` | id、branch_id、kind、payload、UTC created_at、schema_version |
+| `BranchUpdates` | branch_id、cursor、events、child_changes、schema_version。两个事件数组分别按全局事件 ID 升序排列 |
 | `RunResult` | 分支、运行状态、回答、调用次数、用量、耗时、错误和 schema_version |
 | `BranchInfo` | id、parent_id、title、status、updated_at；任务列表使用，不改变消息契约 |
+
+## 工作台历史游标
+
+`GET /api/branches/{branch_id}/updates?after_event=0` 返回 `BranchUpdates`。同一话题下次用返回的 `cursor`，切换话题后从 0 开始。祖先事件遵守分叉时的截点。子代理的文件变更保留原分支 ID，便于按来源恢复。
+
+存储端口 `EventStore.events` 增加可选的排他下界 `after_event`、包含式上界 `through_event` 和类型过滤 `kinds`。一次报告更新用 `EventStore.latest_event_id()` 固定读取上界，回给客户端的游标最多推进到本次已返回的最大事件 ID。SSE 通知丢失时，工作台依照已读游标补读。完整导出由 `GET /api/branches/{branch_id}` 提供。
+
+## 验收证据交接
+
+`agent_task` 的 `working_state` 可包含 `browser_observations`。每项带子代理历史中的工具返回 `event_id`、页面标识和实际观察。短表达式可内联，长表达式通过 `call_event_id` 查阅。摘要只取子代理最后一次文件变更后的不同求值回执，具体测试范围与原始结果以子分支记录为准。自动暂停继续提供最新断点；证据引用来自最近一次带证据字段的断点，显式空列表可以清空引用。
 | `PlannedFile / PlannedTask / TaskPlan` | 文件职责、任务依赖、共享接口、可选tools和deliverable；模型保存的统一计划 |
 | `RequestFootprint` | model_key、tools_hash、message_hashes；用于匹配实报输入锚点，不是tokenizer |
 | `TextRange` | total_characters、offset、next_offset、eof、text；文件/历史统一字符分页结果 |

@@ -218,6 +218,15 @@ class Event:
 
 
 @dataclass(frozen=True)
+class BranchUpdates:
+    branch_id: str
+    cursor: int
+    events: list[Event]
+    child_changes: list[Event]
+    schema_version: int = SCHEMA_VERSION
+
+
+@dataclass(frozen=True)
 class BranchInfo:
     id: str
     parent_id: str | None

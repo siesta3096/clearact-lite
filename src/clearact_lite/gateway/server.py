@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import quote
 
-from fastapi import FastAPI, Request, UploadFile
+from fastapi import FastAPI, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -168,6 +168,10 @@ def create_app(
     @app.get("/api/branches/{branch_id}")
     async def report(branch_id: str):
         return app.state.service.application.report(branch_id)
+
+    @app.get("/api/branches/{branch_id}/updates")
+    async def branch_updates(branch_id: str, after_event: int = Query(default=0, ge=0, le=2**63 - 1)):
+        return app.state.service.application.branch_updates(branch_id, after_event)
 
     @app.post("/api/branches/{branch_id}/fork")
     async def fork(branch_id: str, body: ForkRequest):

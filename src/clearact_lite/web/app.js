@@ -2,10 +2,22 @@
 
 const $ = (selector) => document.querySelector(selector);
 const token = $('meta[name="clearact-token"]').content;
-const ui = { state: null, branch: null, topicRevision: 0, stream: null, refresh: null, busy: false, attachments: [], uploading: false };
+const ui = { state: null, stateRequested: 0, stateApplied: 0, branch: null, history: null, stream: null,
+  refresh: null, busy: false, attachments: [], uploading: false };
 const statuses = { ready: "待开始", finished: "本轮已结束", stopped: "已停止", failed: "运行失败", interrupted: "记录中断", context_limit: "上下文已达上限", output_limit: "输出已达上限" };
 const toolNames = { file_read: "读取文件", file_write: "写入文件", file_list: "浏览文件夹", document_read: "读取文档", history_read: "读取历史", artifact_register: "登记交付", browser_open: "打开浏览器", browser_read: "读取网页", browser_action: "操作浏览器", mcp_list_tools: "发现 MCP 工具", mcp_call_tool: "调用 MCP 工具" };
 Object.assign(toolNames, { file_edit: "分段编辑文件", task_plan: "保存文件计划", agent_task: "运行子代理", task_checkpoint: "保存工作断点" });
+const recordLabels = {
+  "run.started": "开始运行", "run.ended": "本轮结果", "model.started": "请求模型", "model.returned": "模型响应与用量",
+  "context.projected": "上下文整理", "file.written": "文件已写入", "file.restored": "文件已恢复",
+  "tool.started": "工具开始", "tool.returned": "工具返回", "tool.exception": "工具异常",
+  "attachment.linked": "本轮附件", "browser.manual": "用户操作浏览器", "browser.action": "模型操作浏览器",
+  "context.compacted": "上下文已压缩", "capacity.continuation": "容量断点续跑", "task.plan": "文件与任务计划",
+  "task.checkpoint": "工作断点", "task.handoff": "接口与未完成事项交接", "browser.diagnostic": "浏览器原始错误",
+  "agent.started": "子代理开始", "agent.finished": "子代理结果", "reliability.updated": "问题与补救预算",
+  "reliability.diagnosing": "诊断问题", "reliability.blocked": "无变化失败已拦截", "reliability.paused": "保存断点并暂停",
+  "reliability.resolved": "修复证据", "reliability.resumed": "用户要求续跑",
+};
 
 function el(tag, className = "", text = "") {
   const node = document.createElement(tag);
@@ -29,6 +41,11 @@ function notice(message = "") {
 
 function running() { return Boolean(ui.state?.active_branch); }
 function selectedRunning() { return running() && ui.state.active_branch === ui.branch; }
+function inspectorOpen() { return !$("#inspector").classList.contains("hidden"); }
+function clearLiveOutput() {
+  $("#live-output").textContent = "";
+  $("#live-message").classList.add("hidden");
+}
 function showStage(event) {
   const labels = { "run.started": "正在准备任务", "model.started": "模型正在处理", "tool.started": "正在执行：" + (toolNames[event.payload.name] || event.payload.name), "file.written": "文件已写入，快照已保存", "run.ended": statuses[event.payload.status] || "本轮结束" };
   Object.assign(labels, { "context.compacted": "上下文已压缩，完整历史保留", "capacity.continuation": "已保存容量断点，继续请求模型", "agent.started": `子代理正在执行：${event.payload.task_id || ""}`, "agent.finished": "子代理已返回，主代理继续整合" });
@@ -36,8 +53,11 @@ function showStage(event) {
   if (event.kind === "tool.started" && event.payload.executed === false) labels[event.kind] = "操作未执行：需要改变方法";
   if (event.kind === "reliability.diagnosing" && event.payload.reason === "unchanged_successful_observation") labels[event.kind] = "检查结果反复不变，需要改变方法";
   if (event.kind === "run.ended" && event.payload.error?.startsWith("Recovery paused:")) labels[event.kind] = "无法继续推进，断点已保存";
-  if (labels[event.kind]) $("#stage-label").textContent = labels[event.kind];
-  if (event.kind === "agent.progress") $("#stage-label").textContent = `子代理 ${event.payload.task_id}：${toolNames[event.payload.name] || event.payload.kind}`;
+  if (event.kind === "agent.progress") labels[event.kind] = `子代理 ${event.payload.task_id}：${toolNames[event.payload.name] || event.payload.kind}`;
+  if (labels[event.kind] && event.id > ui.history.stageId) {
+    $("#stage-label").textContent = labels[event.kind];
+    ui.history.stageId = event.id;
+  }
 }
 function timeLabel(value) {
   return value ? new Date(value).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "新话题";
@@ -80,8 +100,12 @@ function renderTopics() {
 }
 
 async function refreshState() {
+  const request = ++ui.stateRequested;
+  const state = await api("/api/state");
+  if (request < ui.stateApplied) return;
+  ui.stateApplied = request;
   const previousWorkspace = ui.state?.settings.workspace;
-  ui.state = await api("/api/state");
+  ui.state = state;
   const workspaceChanged = previousWorkspace && previousWorkspace !== ui.state.settings.workspace;
   if (workspaceChanged) {
     ui.attachments = [];
@@ -116,11 +140,11 @@ async function forkAt(eventId = null) {
   notice("已创建对话分支，原话题保留。工作区文件保持当前内容。");
 }
 
-function renderMessages(report) {
+function renderMessages(events, latest) {
   const target = $("#messages");
   target.replaceChildren();
   let attached = null;
-  for (const event of report.events) {
+  for (const event of events) {
     if (event.kind === "attachment.linked") { attached = event.payload; continue; }
     const message = event.payload;
     if (event.kind !== "message" || !["user", "assistant"].includes(message.role)) continue;
@@ -156,10 +180,9 @@ function renderMessages(report) {
     article.append(body);
     target.append(article);
   }
-  const latest = report.runs.at(-1);
   if (latest && latest.status !== "finished") {
-    const start = report.events.findLast((e) => e.kind === "run.started")?.id || 0;
-    const partial = report.events.findLast((e) => e.kind === "model.partial" && e.id > start);
+    const start = events.findLast((e) => e.kind === "run.started")?.id || 0;
+    const partial = events.findLast((e) => e.kind === "model.partial" && e.id > start);
     if (partial) {
       const article = el("article", "message assistant");
       article.append(el("div", "avatar", "✦"));
@@ -171,10 +194,9 @@ function renderMessages(report) {
   }
 }
 
-function renderSummary(report) {
+function renderSummary(run) {
   const summary = $("#run-summary");
   summary.replaceChildren();
-  const run = report.runs.at(-1);
   summary.classList.toggle("hidden", !run);
   if (!run) return;
   const items = [statuses[run.status] || run.status, `${run.model_calls} 次模型调用`, `${run.elapsed_seconds} 秒`, `输入 ${run.usage.input_tokens ?? "未知"} / 输出 ${run.usage.output_tokens ?? "未知"} token`];
@@ -197,11 +219,9 @@ async function saveDownload(path, filename) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function renderDeliveries(report) {
+function renderDeliveries(artifacts) {
   const list = $("#deliveries");
   list.replaceChildren();
-  const artifacts = new Map();
-  for (const e of report.events) if (e.kind === "artifact.registered") artifacts.set(e.payload.path, e);
   if (!artifacts.size) return;
   list.append(el("p", "delivery-caption", "交付文件 · 登记表示文件存在，内容仍以实际核验为准"));
   for (const event of artifacts.values()) {
@@ -218,21 +238,14 @@ function renderDeliveries(report) {
   }
 }
 
-function renderRecords(report) {
+function renderRecords() {
   const actions = $("#action-records");
   const changes = $("#change-records");
-  const opened = new Set([...document.querySelectorAll(".record[open]")].map((node) => node.dataset.eventId));
-  actions.replaceChildren();
-  changes.replaceChildren();
-  const labels = { "run.started": "开始运行", "run.ended": "本轮结果", "model.started": "请求模型", "model.returned": "模型响应与用量", "context.projected": "上下文整理", "file.written": "文件已写入", "file.restored": "文件已恢复", "tool.started": "工具开始", "tool.returned": "工具返回", "tool.exception": "工具异常", "attachment.linked": "本轮附件", "browser.manual": "用户操作浏览器", "browser.action": "模型操作浏览器" };
-  Object.assign(labels, { "context.compacted": "上下文已压缩", "capacity.continuation": "容量断点续跑", "task.plan": "文件与任务计划", "task.checkpoint": "工作断点", "task.handoff": "接口与未完成事项交接", "browser.diagnostic": "浏览器原始错误", "agent.started": "子代理开始", "agent.finished": "子代理结果" });
-  Object.assign(labels, { "reliability.updated": "问题与补救预算", "reliability.diagnosing": "诊断问题", "reliability.blocked": "无变化失败已拦截", "reliability.paused": "保存断点并暂停", "reliability.resolved": "修复证据", "reliability.resumed": "用户要求续跑" });
-  for (const event of [...report.events, ...(report.child_changes || [])].sort((a,b) => a.id-b.id)) {
-    if (!(event.kind in labels)) continue;
+  const pending = ui.history?.records.splice(0) || [];
+  for (const event of pending) {
     const detail = el("details", "record");
     detail.dataset.eventId = String(event.id);
-    detail.open = opened.has(String(event.id));
-    const summary = el("summary", "", `${labels[event.kind]}${event.payload.name ? " · " + (toolNames[event.payload.name] || event.payload.name) : ""}`);
+    const summary = el("summary", "", `${recordLabels[event.kind]}${event.payload.name ? " · " + (toolNames[event.payload.name] || event.payload.name) : ""}`);
     summary.append(el("small", "", `#${event.id} · ${timeLabel(event.created_at)}`));
     detail.append(summary);
     const data = { ...event.payload };
@@ -244,11 +257,13 @@ function renderRecords(report) {
       restore.type = "button";
       restore.dataset.changeEvent = String(event.id);
       restore.addEventListener("click", async () => {
+        const history = ui.history;
         try {
           await api(`/api/branches/${event.branch_id}/restore`, { event_id: event.id });
+          if (history !== ui.history) return;
           await loadReport();
-          notice("已恢复文件，修改前后的历史记录均已保留。");
-        } catch (error) { showError(error); }
+          if (history === ui.history) notice("已恢复文件，修改前后的历史记录均已保留。");
+        } catch (error) { if (history === ui.history) showError(error); }
       });
       detail.append(restore);
       changes.append(detail);
@@ -261,42 +276,80 @@ function renderRecords(report) {
       detail.append(download);
     }
   }
-  if (!actions.children.length) actions.append(el("p", "empty-list", "运行后，这里会显示真实执行记录。"));
-  if (!changes.children.length) changes.append(el("p", "empty-list", "文件写入后的修改预览会显示在这里。"));
+  for (const [list, emptyText] of [[actions, "运行后，这里会显示真实执行记录。"], [changes, "文件写入后的修改预览会显示在这里。"]]) {
+    if (!list.children.length) list.append(el("p", "empty-list", emptyText));
+    else if (list.children.length > 1) list.querySelector(".empty-list")?.remove();
+  }
 }
 
-async function loadReport() {
-  const selected = ui.branch;
-  if (!selected) return;
-  const revision = ui.topicRevision;
-  const report = await api(`/api/branches/${selected}`);
-  if (revision !== ui.topicRevision) return;
+function applyReportUpdates(history, updates) {
   const area = $(".content-area");
   const follow = area.scrollHeight - area.scrollTop - area.clientHeight < 140;
   $("#welcome").classList.add("hidden");
   $("#conversation").classList.remove("hidden");
-  renderMessages(report);
-  renderSummary(report);
-  renderDeliveries(report);
-  renderRecords(report);
+  const messages = updates.events.filter((event) =>
+    ["attachment.linked", "run.started", "model.partial"].includes(event.kind) ||
+    event.kind === "message" && ["user", "assistant"].includes(event.payload.role)
+  );
+  const run = updates.events.findLast((event) => event.kind === "run.ended");
+  const artifacts = updates.events.filter((event) => event.kind === "artifact.registered");
+  for (const message of messages) history.messages.push(message);
+  for (const artifact of artifacts) history.artifacts.set(artifact.payload.path, artifact);
+  if (run) history.run = run.payload;
+  if (messages.length || run) renderMessages(history.messages, history.run);
+  if (run) renderSummary(history.run);
+  if (artifacts.length) renderDeliveries(history.artifacts);
+  const records = [...updates.events, ...updates.child_changes]
+    .filter((event) => Object.hasOwn(recordLabels, event.kind))
+    .sort((a, b) => a.id - b.id);
+  for (const record of records) history.records.push(record);
+  if (records.length && inspectorOpen()) renderRecords();
   if (!selectedRunning()) $("#live-message").classList.add("hidden");
   else {
-    const latestStage = report.events.findLast((e) => ["run.started", "model.started", "tool.started", "file.written", "reliability.diagnosing", "reliability.blocked", "reliability.paused"].includes(e.kind));
+    const latestStage = updates.events.findLast((e) => ["run.started", "model.started", "tool.started", "file.written", "agent.started", "agent.progress", "agent.finished", "reliability.diagnosing", "reliability.blocked", "reliability.paused"].includes(e.kind));
     if (latestStage) showStage(latestStage);
   }
+  history.cursor = updates.cursor;
   setButtons();
   if (follow) area.scrollTop = area.scrollHeight;
 }
 
+async function loadReport() {
+  const { branch, history } = ui;
+  if (!branch) return;
+  clearTimeout(ui.refresh);
+  ui.refresh = null;
+  history.dirty = true;
+  if (!history.request) {
+    history.request = (async () => {
+      try {
+        do {
+          history.dirty = false;
+          const updates = await api(`/api/branches/${branch}/updates?after_event=${history.cursor}`);
+          if (history !== ui.history) return;
+          applyReportUpdates(history, updates);
+        } while (history.dirty);
+      } catch (error) {
+        if (history === ui.history) throw error;
+      } finally {
+        history.request = null;
+      }
+    })();
+  }
+  await history.request;
+}
+
 function switchTopicView(branch) {
   ui.branch = branch;
-  ui.topicRevision++;
-  for (const id of ["messages", "deliveries", "run-summary"]) $("#" + id).replaceChildren();
+  ui.history = { cursor: 0, messages: [], run: null, artifacts: new Map(), records: [], stageId: 0, request: null, dirty: false };
+  clearTimeout(ui.refresh);
+  ui.refresh = null;
+  for (const id of ["messages", "deliveries", "action-records", "change-records"]) $("#" + id).replaceChildren();
+  renderSummary(null);
   $("#conversation").classList.add("hidden");
   $("#welcome").classList.toggle("hidden", Boolean(branch));
-  renderRecords({ events: [] });
-  $("#live-output").textContent = "";
-  $("#live-message").classList.add("hidden");
+  if (inspectorOpen()) renderRecords();
+  clearLiveOutput();
   $("#sidebar").classList.remove("open");
   notice();
   renderTopics();
@@ -323,6 +376,10 @@ function openInspector(open) {
   if (open && typeof showBrowserPanel === "function") showBrowserPanel(false);
   $("#inspector").classList.toggle("hidden", !open);
   $("#inspector-toggle").setAttribute("aria-expanded", String(open));
+  if (open) {
+    renderRecords();
+    setButtons();
+  }
 }
 
 function scheduleReport() {
@@ -331,15 +388,37 @@ function scheduleReport() {
 
 function connectStream() {
   ui.stream?.close();
+  let sequence = ui.state.sequence;
+  let disconnected = false;
   ui.stream = new EventSource(`/api/stream?after=${ui.state.sequence}`);
-  ui.stream.onopen = () => { $("#connection").classList.remove("offline"); $("#connection span").textContent = "本地网关已连接"; };
-  ui.stream.onerror = () => { $("#connection").classList.add("offline"); $("#connection span").textContent = "连接中断，正在重连"; };
+  ui.stream.onopen = () => {
+    $("#connection").classList.remove("offline");
+    $("#connection span").textContent = "本地网关已连接";
+    if (disconnected) {
+      disconnected = false;
+      refreshState().then(() => {
+        if (ui.state.sequence < sequence) connectStream();
+        return loadReport();
+      }).catch(showError);
+    }
+  };
+  ui.stream.onerror = () => {
+    disconnected = true;
+    clearLiveOutput();
+    $("#connection").classList.add("offline");
+    $("#connection span").textContent = "连接中断，正在重连";
+  };
   ui.stream.onmessage = (message) => {
     const frame = JSON.parse(message.data);
-    if (frame.kind === "state") {
-      refreshState().then(() => { if (ui.branch) return loadReport(); }).catch(showError);
-    } else if (frame.kind === "error") notice(frame.payload.message);
-    else if (frame.kind === "browser" && typeof refreshBrowser === "function") refreshBrowser().catch(showError);
+    const missedFrames = frame.sequence > sequence + 1;
+    sequence = frame.sequence;
+    if (missedFrames) clearLiveOutput();
+    if (missedFrames || frame.kind === "state") refreshState().then(loadReport).catch(showError);
+    if (frame.kind === "error") notice(frame.payload.message);
+    else if (frame.kind === "browser") {
+      if (typeof refreshBrowser === "function") refreshBrowser().catch(showError);
+      if (ui.branch) scheduleReport();
+    }
     else if (frame.kind === "delta" && frame.payload.branch_id === ui.branch) {
       $("#live-message").classList.remove("hidden");
       $("#live-output").append(document.createTextNode(frame.payload.text));
@@ -350,8 +429,7 @@ function connectStream() {
       if (event.branch_id !== ui.branch) return;
       showStage(event);
       if (event.kind === "model.started" || (event.kind === "message" && event.payload.role === "assistant")) {
-        $("#live-output").textContent = "";
-        $("#live-message").classList.add("hidden");
+        clearLiveOutput();
       }
       scheduleReport();
     }

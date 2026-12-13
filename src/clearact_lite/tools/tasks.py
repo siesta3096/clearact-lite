@@ -76,9 +76,10 @@ class DelegateTask:
     spec = ToolSpec(
         "agent_task",
         "Execute a planned task in an independent child context, serially on the local model. "
-        "Parent receives interfaces, unresolved work, file changes and report references; "
+        "Parent receives interfaces, unresolved work, file changes and available check evidence even after a pause; "
         "full child messages stay in its branch. "
-        "You must integrate/test the project yourself. Child may continue from existing files after interruption.",
+        "Integrate the project using applicable child evidence, and check only gaps or affected behavior. "
+        "Child may continue from existing files after interruption.",
         object_schema({"task_id": {"type": "string"}}, ["task_id"]),
     )
 

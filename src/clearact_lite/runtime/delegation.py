@@ -5,7 +5,7 @@ from dataclasses import asdict
 
 from clearact_lite.context.builder import ContextBuilder
 from clearact_lite.context.compaction import tool_facts
-from clearact_lite.core.contracts import HandoffFile, InterfaceContract, TaskHandoff, TaskPlan, ToolResult
+from clearact_lite.core.contracts import Event, HandoffFile, InterfaceContract, TaskHandoff, TaskPlan, ToolResult
 from clearact_lite.runtime.reliability import state_from_events
 from clearact_lite.runtime.runner import ExecutionContext, Runner
 from clearact_lite.storage.snapshots import digest, workspace_path
@@ -30,6 +30,54 @@ def report_excerpt(text):
     if len(text) <= 1600:
         return text
     return text[:1000] + "\n[Report middle omitted; full text at report_event_id]\n" + text[-500:]
+
+
+def browser_observations(events: list[Event]) -> list[dict]:
+    """Collect distinct page evaluations after the last child write, with full receipts in history."""
+    version = max((e.id for e in events if e.kind in {"file.written", "file.restored"}), default=0)
+    calls: dict[str, tuple[int, str]] = {}
+    observations: dict[tuple[str, str, str], tuple[int, int]] = {}
+    for event in events:
+        if event.id <= version or not event.payload.get("executed", True):
+            continue
+        data = event.payload
+        if event.kind == "tool.started" and data.get("name") == "browser_action":
+            args = data["arguments"]
+            if args.get("action") == "evaluate" and isinstance(args.get("value"), str):
+                calls[data["call_id"]] = (event.id, args["value"])
+        elif event.kind == "tool.returned" and (call := calls.pop(data["call_id"], None)) is not None:
+            if data.get("is_error"):
+                continue
+            try:
+                receipt = json.loads(data["content"])
+            except ValueError:
+                continue
+            if isinstance(receipt, dict) and receipt.get("evaluation") is not None:
+                call_id, expression = call
+                value = receipt["evaluation"]
+                observed = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, sort_keys=True)
+                observations.setdefault((receipt.get("url") or "", expression, observed), (event.id, call_id))
+
+    def excerpt(text: str, limit: int) -> str:
+        return text if len(text) <= limit else text[:limit] + "…"
+
+    view = []
+    budget = 2450
+    for (url, expression, observed), (event_id, call_id) in reversed(observations.items()):
+        item = {
+            "event_id": event_id,
+            "page": excerpt(url.rsplit("/", 1)[-1] or url, 64),
+            "observed": excerpt(observed, 125),
+        }
+        if len(expression) <= 65:
+            item["expression"] = expression
+        else:
+            item["call_event_id"] = call_id
+        budget -= len(json.dumps(item, ensure_ascii=False))
+        if budget < 0:
+            break
+        view.append(item)
+    return list(reversed(view))
 
 
 class AssignedFileTool:
@@ -229,6 +277,8 @@ class DelegationManager:
             "the parent's responsibility unless your assigned task explicitly includes them and provides those tools. "
             "Use manageable complete chunks. Report actual changes, checks, unresolved work concisely. "
             "history_read and task_checkpoint are always available, in addition to the selected execution tools. "
+            "When an assigned check group finishes, a checkpoint can name its tested behavior, actual result, "
+            "receipt event IDs and pending cases. Do not wait for every case to finish before preserving evidence. "
             "For interface handoffs, task_checkpoint can record actual interfaces and unresolved items. "
             "Planned contracts are intentions, not proof of exports. Check file versions before relying on reports; "
             "history_read can read handed-off branches using their branch_id and event_id. "
@@ -268,6 +318,7 @@ class DelegationManager:
         checkpoint = checkpoints[-1] if checkpoints else None
         data = checkpoint.payload if checkpoint else {}
         reports = [e for e in child_events if e.kind == "run.ended"]
+        evidence_checkpoint = next((e for e in reversed(checkpoints) if "evidence_event_ids" in e.payload), None)
         interface_checkpoint = next((e for e in reversed(checkpoints) if "interfaces" in e.payload), None)
         unresolved_checkpoint = next((e for e in reversed(checkpoints) if "unresolved" in e.payload), None)
         contracts = (
@@ -288,12 +339,16 @@ class DelegationManager:
             interfaces=contracts,
             interface_source="checkpoint" if interface_checkpoint else "plan" if contracts else "none",
             unresolved=unresolved,
-            evidence_event_ids=tuple(i for i in data.get("evidence_event_ids", ()) if i in valid_ids),
+            evidence_event_ids=tuple(
+                i for i in (evidence_checkpoint.payload["evidence_event_ids"] if evidence_checkpoint else ())
+                if i in valid_ids
+            ),
             checkpoint_event_id=checkpoint.id if checkpoint else None,
             interface_checkpoint_event_id=interface_checkpoint.id if interface_checkpoint else None,
             unresolved_checkpoint_event_id=unresolved_checkpoint.id if unresolved_checkpoint else None,
         )
         handoff_event = emit("task.handoff", asdict(handoff))
+        observations = browser_observations(child_events)
         receipt = {
             "task_id": task_id,
             "branch_id": branch,
@@ -304,13 +359,20 @@ class DelegationManager:
             "acceptance": "not_independently_verified",
             "deliverable": task.deliverable,
             "working_state": {
-                "successful_tool_facts": tool_facts(context.store.events(branch)),
-                "recovery": state_from_events(context.store.events(branch)).context_view(),
+                "successful_tool_facts": tool_facts(child_events),
+                "recovery": state_from_events(child_events).context_view(),
                 "checkpoints": [
-                    {"event_id": e.id, **e.payload} for e in context.store.events(branch) if e.kind == "task.checkpoint"
-                ][-2:],
+                    {"event_id": e.id, **{key: value for key, value in e.payload.items() if key != "recovery"}}
+                    for e in checkpoints[-2:]
+                ],
                 "report_reference": {"branch_id": branch, "kind": "run.ended", "event_id": reports[-1].id},
-                "review": "Parent decides focused checks; reuse valid evidence; unresolved work is not acceptance",
+                "review": (
+                    "Use the checkpoint and recorded outcomes as the baseline even when stopped. "
+                    "An observation only covers what its receipt demonstrates for the tested version. "
+                    "Check only uncovered requirements or those affected by a change. "
+                    "Use this branch_id and event_id with history_read for a full evidence receipt."
+                ),
+                **({"browser_observations": observations} if observations else {}),
             },
         }
         done.discard(task_id)

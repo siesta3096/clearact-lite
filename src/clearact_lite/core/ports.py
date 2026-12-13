@@ -22,7 +22,16 @@ class ModelProvider(Protocol):
 class EventStore(Protocol):
     def append(self, branch_id: str, kind: str, payload: dict[str, Any]) -> Event: ...
 
-    def events(self, branch_id: str) -> list[Event]: ...
+    def events(
+        self,
+        branch_id: str,
+        *,
+        after_event: int = 0,
+        through_event: int | None = None,
+        kinds: tuple[str, ...] | None = None,
+    ) -> list[Event]: ...
+
+    def latest_event_id(self) -> int: ...
 
     def fork(self, branch_id: str | None = None, at_event: int | None = None) -> str: ...
 

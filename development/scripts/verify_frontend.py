@@ -10,6 +10,7 @@ import socket
 import threading
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 import httpx
@@ -61,8 +62,6 @@ def local_settings(root: Path, reference: Path | None) -> Settings:
 
     def expand(value):
         return re.sub(r"\$\{([A-Z0-9_]+)(?::([^}]*))?\}", lambda m: values.get(m[1], m[2] or ""), value)
-
-    from urllib.parse import urlsplit
 
     matches = [
         p
@@ -138,6 +137,8 @@ async def verify_scripted(root: Path, browser):
         page = await context.new_page()
         errors = []
         page.on("pageerror", lambda error: errors.append(str(error)))
+        requests = []
+        page.on("request", lambda request: requests.append(urlsplit(request.url)))
         try:
             await page.goto(server.url)
             await expect(page.locator("#connection span")).to_have_text("本地网关已连接")
@@ -164,11 +165,16 @@ async def verify_scripted(root: Path, browser):
             await send(page, "修改文件并交付")
             await wait_finished(page)
             assert (workspace / "result.txt").read_text(encoding="utf-8") == "修改后的内容"
+            await expect(page.locator(".record")).to_have_count(0)
             await page.locator("#inspector-toggle").click()
             await page.locator("#tab-changes").click()
             changes = page.locator("#change-records details")
             await changes.nth(1).locator("summary").click()
             await expect(changes.nth(1).locator("pre")).to_contain_text("初始内容")
+            cursors = [int(parse_qs(url.query)["after_event"][0]) for url in requests if url.path.endswith("/updates")]
+            assert cursors[0] == 0 and any(cursor > 0 for cursor in cursors)
+            assert not any(re.fullmatch(r"/api/branches/[^/]+", url.path) for url in requests)
+            result["checks"].append("incremental_reports_and_lazy_inspector")
             await page.screenshot(path=str(root / "desktop-changes.png"))
             topic = page.locator(".topic.active")
             original_branch = await topic.get_attribute("data-branch-id")
@@ -187,7 +193,7 @@ async def verify_scripted(root: Path, browser):
             await expect(page.locator("#topic-count")).to_have_text("2")
             await expect(page.locator("#topic-subtitle")).to_contain_text("历史分支")
             await expect(page.locator(".restore-button").first).to_be_attached()
-            report_url = f"{server.url}/api/branches/{original_branch}"
+            report_url = f"{server.url}/api/branches/{original_branch}/updates?after_event=0"
             pending_report = asyncio.get_running_loop().create_future()
             release_report = asyncio.Event()
 
@@ -215,6 +221,56 @@ async def verify_scripted(root: Path, browser):
             await page.reload()
             await expect(page.locator("#topic-count")).to_have_text("2")
             result["checks"].append("fork_and_reload_history")
+            await expect(page.locator("#conversation")).to_be_visible()
+            await expect(page.locator("#connection span")).to_have_text("本地网关已连接")
+            state_url = f"{server.url}/api/state"
+            old_state_ready = asyncio.Event()
+            release_old_state = asyncio.Event()
+
+            async def delay_old_state(route):
+                if old_state_ready.is_set():
+                    await route.continue_()
+                    return
+                captured = await route.fetch()
+                old_state_ready.set()
+                await release_old_state.wait()
+                await route.fulfill(response=captured)
+
+            await page.route(state_url, delay_old_state)
+            try:
+                await page.evaluate("() => { window.delayedStateRefresh = refreshState(); }")
+                await asyncio.wait_for(old_state_ready.wait(), timeout=5)
+                await page.locator("#new-topic").click()
+                new_prompt = "旧状态迟到后保留这个话题"
+                await send(page, new_prompt)
+                await wait_finished(page)
+                active = page.locator(".topic.active").filter(has_text=new_prompt)
+                await expect(active).to_be_visible()
+                release_old_state.set()
+                await page.evaluate("() => window.delayedStateRefresh")
+                await expect(active).to_be_visible()
+            finally:
+                release_old_state.set()
+                await page.unroute(state_url, delay_old_state)
+            result["checks"].append("old_state_response_does_not_clear_new_topic")
+            missed_prompt = "模拟离线期间创建文件"
+            async with asyncio.timeout(5):
+                await page.evaluate("""async (prompt) => {
+                    const onmessage = ui.stream.onmessage;
+                    ui.stream.onmessage = null;
+                    try {
+                        await api("/api/runs", {prompt, branch_id: ui.branch, attachment_ids: []});
+                        while ((await api("/api/state")).active_branch) {
+                            await new Promise(resolve => setTimeout(resolve, 25));
+                        }
+                        ui.stream.dispatchEvent(new Event("error"));
+                        ui.stream.dispatchEvent(new Event("open"));
+                    } finally {
+                        ui.stream.onmessage = onmessage;
+                    }
+                }""", missed_prompt)
+            await expect(page.get_by_text(missed_prompt, exact=True)).to_be_visible()
+            result["checks"].append("stream_reconnect_catches_up_missed_events")
             await send(page, "等待停止")
             await expect(page.locator("#stage")).to_be_visible()
             await page.locator("#stop-run").click()

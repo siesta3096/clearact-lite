@@ -23,6 +23,7 @@ class SQLiteStore:
                 kind TEXT NOT NULL, payload TEXT NOT NULL, created TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS events_branch ON events(branch, id);
+            CREATE INDEX IF NOT EXISTS events_branch_kind ON events(branch, kind, id);
         """)
         row = self.connection.execute("SELECT version FROM metadata").fetchone()
         if row is None:
@@ -52,14 +53,41 @@ class SQLiteStore:
             )
         return Event(cursor.lastrowid, branch_id, kind, payload, created)
 
-    def events(self, branch_id: str) -> list[Event]:
+    def events(
+        self,
+        branch_id: str,
+        *,
+        after_event: int = 0,
+        through_event: int | None = None,
+        kinds: tuple[str, ...] | None = None,
+    ) -> list[Event]:
         parent, cutoff = self._branch(branch_id)
-        inherited = [] if parent is None else [e for e in self.events(parent) if e.id <= cutoff]
+        if kinds == () or (through_event is not None and through_event <= after_event):
+            return []
+        inherited = []
+        if parent is not None and cutoff > after_event:
+            inherited = self.events(
+                parent,
+                after_event=after_event,
+                through_event=cutoff if through_event is None else min(cutoff, through_event),
+                kinds=kinds,
+            )
+        filters = ["branch=?", "id>?"]
+        arguments = [branch_id, after_event]
+        if through_event is not None:
+            filters.append("id<=?")
+            arguments.append(through_event)
+        if kinds is not None:
+            filters.append("kind IN (" + ", ".join("?" for _ in kinds) + ")")
+            arguments.extend(kinds)
         rows = self.connection.execute(
-            "SELECT id, branch, kind, payload, created FROM events WHERE branch=? ORDER BY id",
-            (branch_id,),
-        ).fetchall()
+            "SELECT id, branch, kind, payload, created FROM events WHERE " + " AND ".join(filters) + " ORDER BY id",
+            arguments,
+        )
         return inherited + [Event(row[0], row[1], row[2], json.loads(row[3]), row[4]) for row in rows]
+
+    def latest_event_id(self) -> int:
+        return self.connection.execute("SELECT COALESCE(MAX(id), 0) FROM events").fetchone()[0]
 
     def fork(self, branch_id: str | None = None, at_event: int | None = None) -> str:
         cutoff = None

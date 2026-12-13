@@ -74,6 +74,75 @@ def test_http_run_report_download_fork_and_restore(tmp_path):
     asyncio.run(scenario())
 
 
+def test_http_branch_updates_include_only_new_visible_events_and_child_changes(tmp_path, monkeypatch):
+    async def scenario():
+        async with gateway(tmp_path) as (client, app):
+            application = app.state.service.application
+            store = application.store
+            original = application.fork()
+            initial_message = store.append(original, "message", {"role": "user", "content": "project"})
+            worker = application.fork()
+            start = store.append(original, "agent.started", {"branch_id": worker})
+            path = application.settings.workspace / "child.txt"
+
+            def emit(kind, payload):
+                return store.append(worker, kind, payload)
+
+            application.snapshots.write_text(path, "child version", emit)
+            child_write = store.events(worker)[-1]
+            fork = application.fork(original, start.id)
+            branch = application.fork(fork, start.id)
+            store.append(original, "run.started", {})
+            store.append(fork, "browser.manual", {})
+            store.append(worker, "tool.returned", {"content": "child-only detail"})
+            endpoint = f"/api/branches/{branch}/updates"
+
+            first = (await client.get(endpoint)).raise_for_status().json()
+            assert first["schema_version"] == 1
+            assert first["branch_id"] == branch
+            assert first["cursor"] == child_write.id
+            assert [event["id"] for event in first["events"]] == [initial_message.id, start.id]
+            assert [event["id"] for event in first["child_changes"]] == [child_write.id]
+
+            second_message = store.append(branch, "message", {"role": "assistant", "content": "project update"})
+            restored = await client.post(f"/api/branches/{worker}/restore", json={"event_id": child_write.id})
+            assert restored.raise_for_status().json()["restored"] is True
+            assert not path.exists()
+            restore_event = store.events(worker)[-1]
+            second = (await client.get(endpoint, params={"after_event": first["cursor"]})).raise_for_status().json()
+            assert second["cursor"] == restore_event.id
+            assert [event["id"] for event in second["events"]] == [second_message.id]
+            assert [event["id"] for event in second["child_changes"]] == [restore_event.id]
+
+            empty = (await client.get(endpoint, params={"after_event": second["cursor"]})).raise_for_status().json()
+            assert empty["cursor"] == second["cursor"]
+            assert empty["events"] == empty["child_changes"] == []
+            assert (await client.get(endpoint, params={"after_event": -1})).status_code == 422
+            full = (await client.get(f"/api/branches/{branch}")).raise_for_status().json()
+            assert full["events"] == first["events"] + second["events"]
+            assert full["child_changes"] == first["child_changes"] + second["child_changes"]
+            assert {"runs", "artifacts", "children"} <= full.keys()
+
+            latest_event_id = store.latest_event_id
+
+            def append_after_read_boundary():
+                boundary = latest_event_id()
+                store.append(branch, "browser.manual", {})
+                application.snapshots.write_text(path, "new child version", emit)
+                return boundary
+
+            with monkeypatch.context() as patch:
+                patch.setattr(store, "latest_event_id", append_after_read_boundary)
+                bounded = (await client.get(endpoint, params={"after_event": second["cursor"]})).json()
+            assert bounded == empty
+            later = (await client.get(endpoint, params={"after_event": bounded["cursor"]})).json()
+            assert [event["kind"] for event in later["events"]] == ["browser.manual"]
+            assert [event["kind"] for event in later["child_changes"]] == ["file.written"]
+            assert later["cursor"] == later["child_changes"][0]["id"]
+
+    asyncio.run(scenario())
+
+
 def test_settings_preserve_clear_and_never_echo_secret(tmp_path):
     async def scenario():
         config = tmp_path / "config.json"

@@ -7,19 +7,19 @@
 | 板块 | 职责与本轮变化 |
 | --- | --- |
 | settings / bootstrap | 唯一配置与工具装配；模型、容量与有界诊断预算 |
-| core | 唯一公共消息、事件、用量、计划、ToolFact/RecoveryState、浏览器诊断与结构化交接；v1兼容 |
-| application | CLI/网页唯一入口；子记录索引、修改预览、恢复、父子用量 |
+| core | 唯一公共消息、事件、用量、计划、ToolFact/RecoveryState、浏览器诊断、结构化交接与增量历史 |
+| application | CLI/网页唯一入口；子记录索引、游标历史、修改预览、恢复、父子用量 |
 | runtime.runner | 主/子统一工具循环；容量续跑、真实执行标记、诊断与断点暂停、停止/超时和真实调用统计 |
 | runtime.reliability | 重复错误及不变观察的有限诊断，问题预算及断点；不调用模型或重放 |
-| runtime.delegation | 有限增量/文件/接口/依赖、串行独立子历史；基础历史/断点能力始终可用，记录实际工具集合；结构化接口/待办、文件版本及原文交接，最新失败覆盖旧成功 |
+| runtime.delegation | 计划、文件和接口依赖、串行独立子历史；交接文件版本、断点、浏览器观察与完整回执坐标 |
 | context.budget【新增】 | 同模型/工具/消息前缀实报输入锚点，新增内容界限；无匹配时保守估算 |
 | context.builder / compaction【修改】 | 稳定事实索引、成功调用参数及补救状态，保留用户原文和必要完整事务；60%软目标，无总结模型 |
 | providers | 本地兼容HTTP/SSE模型，单次请求由messages决定；保持已加载模型 |
 | tools | 原十一项＋file_edit/task_plan/agent_task/task_checkpoint，共十五项；统一Schema与ToolResult |
 | integrations | 懒启动真实Playwright与MCP；共享会话，页面创建即被动捕获原始错误，动作与诊断留原始分支 |
 | tools.desktop | Windows 可选桌面工具，枚举窗口、保存主屏截图；键盘输入比对前台窗口 ID，回执记录系统接受的事件数 |
-| storage | 完整SQLite消息/分支、写前快照、版本核对、字节/文本尾部、附件与写锁 |
-| gateway / web / cli | HTTP v1/SSE；参数控件、压缩/子代理/续跑阶段、子记录下载和父子修改恢复 |
+| storage | 完整 SQLite 消息与分支；支持事件区间查询、写前快照、版本核对、附件与写锁 |
+| gateway / web / cli | HTTP v1/SSE；从游标补读消息与文件变化，按需显示执行记录，下载完整历史与恢复修改 |
 | development | 与Agent本体分开；测试、失败、用量、图、完整职责树及授权实施方案 |
 
 ## 总运行流程图
@@ -33,7 +33,7 @@ flowchart TD
     M --> D{模型返回什么？}
     D -->|工具调用| G{原样确定性失败且状态未变？}
     G -->|否| T[统一文件/子代理/浏览器/MCP工具]
-    T --> H[保存完整结果、版本、事实和未完成事项]
+    T --> H[保存完整结果与文件版本；子代理交接已有观察和待办]
     H --> Q{观察结果是否反复不变？}
     Q -->|否| C
     Q -->|达到4次| R
@@ -47,6 +47,8 @@ flowchart TD
 ```
 
 子代理是工具层内的一次受委派执行，同样使用Runner，但有独立消息分支；返回有界接口/未完成项/首尾报告和完整历史坐标给主代理。模型先列文件职责和公共接口，再决定逐项委派及整合。当前子代理单层串行，非多进程同时加载多份模型。主循环仍只有一个用户任务入口。
+
+工作台收到流式进度通知后，从当前话题游标向 Application 补读新增事件和子代理文件变更。侧栏打开后才创建记录条目。实现和验证见[本轮改动](changes/2026-12-13-workbench-and-handoff.md)。
 
 2026-11-08将history_read/task_checkpoint保留为基础交接能力；计划tools只选择其他执行工具，空数组表示不选其他工具。新task.assignment.effective_tools记录实际集合；权限和写入路径约束不变。计划说明建议明确接口提供者/消费者和共享入口整合负责人，没有新增执行阶段或审查模型。本轮回归87项通过，模型恢复后真实三模块任务、实际接口交接和独立Edge验收通过（133.516秒、39次调用）；首次连接失败保留，大型任务可靠性仍未证明。见[修复说明和解释图](changes/2026-11-08-handoff-baseline.md)。
 
@@ -76,6 +78,7 @@ clearact-lite/
 │   │   │   ├── 2026-12-01-reliability-audit.md                                                        全功能验收清单及修复前失败现场
 │   │   │   ├── 2026-12-02-decomposition-strategy.md                                                  实现分工与整合提示调整及借阅台对照验收
 │   │   │   ├── 2026-12-11-topic-switch.md                                                             切换话题时的文件恢复控件、旧响应与 Edge 验收
+│   │   │   ├── 2026-12-13-workbench-and-handoff.md                                                    验收证据交接、游标刷新、侧栏按需渲染与复测
 │   │   │   ├── 2026-12-03-browser-evidence.md                                                        浏览器稳定证据比较、止损和原始回执回放
 │   │   │   ├── 2026-10-22-capabilities-tree.txt                                                             本轮完整逐文件职责树快照
 │   │   │   ├── 2026-10-22-capabilities.md                                                                   本轮解释图、实际验证、用量与未通过项
@@ -136,7 +139,7 @@ clearact-lite/
 │   │   ├── test_desktop.py                                                                                  桌面键盘参数和 Shift 符号回归
 │   │   ├── test_evaluation_harness.py                                                                       开发侧人工停止观察器回归，真实取消接口与结果落盘，不调用模型
 │   │   ├── test_foundation.py                                                                               运行、分支、快照、恢复、停止与模型协议测试
-│   │   ├── test_gateway.py                                                                                  本机 HTTP、设置脱敏、停止、恢复与下载测试
+│   │   ├── test_gateway.py                                                                                  本机 HTTP、增量游标、设置脱敏、停止、恢复与下载测试
 │   │   ├── test_handoffs.py                                                                                 接口/版本/历史权限、显式或空工具清单及交接全文取回回归
 │   │   ├── test_long_work.py                                                                                压缩保真/协议、断点、追加版本、子隔离/停止和累计用量测试
 │   │   └── test_reliability.py                                                                              确定性错误止损、换方法恢复、误拦截边界、归档与子代理交接回归
@@ -150,18 +153,17 @@ clearact-lite/
 │       │   └── compaction.py                                                                                完整事务归档和固定事实索引，保留错误观察、子交接及原文坐标
 │       ├── core/
 │       │   ├── __init__.py                                                                                  clearact_lite包边界
-│       │   ├── contracts.py                                                                                 唯一v1消息/计划/用量/浏览器诊断/结构化接口与交接DTO，兼容可选字段
+│       │   ├── contracts.py                                                                                 唯一 v1 消息、计划、用量、增量历史、浏览器诊断与结构化交接数据
 │       │   ├── errors.py                                                                                    协议、容量与恢复冲突的显式异常
 │       │   └── ports.py                                                                                     统一模型、存储、浏览器、MCP 和 DelegationPort 扩展协议
 │       ├── gateway/
 │       │   ├── __init__.py                                                                                  clearact_lite包边界
-│       │   ├── contracts.py                                                                                 唯一v1消息/计划/用量/浏览器诊断/结构化接口与交接DTO，兼容可选字段
-│       │   ├── server.py                                                                                    本机 HTTP/SSE、上传/浏览器/MCP 路由与静态资源
+│       │   ├── contracts.py                                                                                 网关请求参数校验
+│       │   ├── server.py                                                                                    本机 HTTP/SSE、历史游标、上传/浏览器/MCP 路由与静态资源
 │       │   └── service.py                                                                                   活动运行、配置保存、上传限制及实时帧
 │       ├── integrations/
 │       │   ├── __init__.py                                                                                  clearact_lite包边界
 │       │   ├── browser.py                                                                                   浏览器打开/读取/操作三个统一工具及 Schema
-│       │   ├── desktop.py   Windows 可选窗口枚举、截图、鼠标和前台窗口键盘输入
 │       │   ├── browser_diagnostics.py                                                                       被动收集原始脚本/console/资源/HTTP错误；独立文档记录与有界模型回执，无重试
 │       │   ├── config.py                                                                                    三种 MCP 传输配置归一化、校验、私密值保留
 │       │   └── mcp.py                                                                                       服务/工具发现与调用两个统一工具，依赖 MCPPort
@@ -170,18 +172,19 @@ clearact-lite/
 │       │   └── openai_compatible.py                                                                         本地兼容 HTTP/SSE，组装流式调用与原始响应
 │       ├── runtime/
 │       │   ├── __init__.py                                                                                  clearact_lite包边界
-│       │   ├── delegation.py                                                                                模型计划、串行独立子分支、基础交接工具及实际集合、接口/版本/原文交接
+│       │   ├── delegation.py                                                                                模型计划、独立子分支、接口/版本/原文及有界浏览器证据交接
 │       │   ├── reliability.py                                                                               统一重复错误及成功检查停滞的有界诊断、原始证据与恢复；不调用模型
 │       │   └── runner.py                                                                                    主子统一循环、分工与整合提示、容量续跑和断点停止
 │       ├── storage/
 │       │   ├── __init__.py                                                                                  clearact_lite包边界
 │       │   ├── lease.py                                                                                     操作系统工作区写锁
 │       │   ├── snapshots.py                                                                                 写前快照、版本核对、恢复、字节数和文本尾部元信息
-│       │   ├── sqlite.py                                                                                    追加事件、完整消息、历史分支和事务边界
+│       │   ├── sqlite.py                                                                                    追加事件、完整消息、分支继承与事件区间读取
 │       │   └── uploads.py                                                                                   原始附件 blob、独立工作副本、元信息及哈希
 │       ├── tools/
 │       │   ├── __init__.py                                                                                  clearact_lite包边界
 │       │   ├── browser.py                                                                                   浏览器打开/读取/操作三个统一工具及 Schema
+│       │   ├── desktop.py                                                                                   Windows 窗口枚举、截图、鼠标和前台窗口键盘输入
 │       │   ├── documents.py                                                                                 按需提取 PDF/DOCX/XLSX/XLSM 内容与公式
 │       │   ├── files.py                                                                                     目录根兼容、文件读取/交付、分段追加与局部编辑
 │       │   ├── history.py                                                                                   按字符读取本分支、委派子分支及显式交接来源的完整原文
@@ -189,7 +192,7 @@ clearact-lite/
 │       │   ├── registry.py                                                                                  统一工具注册、Schema 校验和异步资源释放
 │       │   └── tasks.py                                                                                     计划/委派/断点工具和统一接口Schema，职责边界、文件所有权和交接说明
 │       ├── web/
-│       │   ├── app.js                                                                                       HTTP/SSE、话题视图切换、压缩/续跑/子代理阶段、子修改与记录下载
+│       │   ├── app.js                                                                                       HTTP/SSE、话题游标、侧栏按需渲染、阶段进度与完整记录下载
 │       │   ├── capabilities.js                                                                              上传/拖放/粘贴、MCP 编辑连接和共享浏览器操作
 │       │   ├── index.html                                                                                   工作台、MCP/浏览器/附件及长任务参数控件
 │       │   └── style.css                                                                                    响应式浅色/深色界面、附件和侧栏布局

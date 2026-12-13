@@ -363,6 +363,84 @@ def test_reload_click_read_and_restore_loop_stops_and_keeps_original_receipts(tm
         app.close()
 
 
+def test_paused_child_hands_distinct_current_browser_observations_and_citations_to_parent(tmp_path):
+    class Browser:
+        spec = ToolSpec("browser_action", "browser fixture", {"type": "object"})
+        calls = 0
+        branch = None
+
+        async def execute(self, arguments, context):
+            self.calls += 1
+            self.branch = context.branch_id
+            values = {"checkOldPage()": "stale", "checkSearch()": {"rows": 2}, "checkStock()": False}
+            return ToolResult(browser_receipt(self.calls, evaluation=values[arguments["value"]]))
+
+    class Provider:
+        child_calls = 0
+        parent_calls = 0
+        evidence_id = None
+
+        async def complete(self, messages, tools, on_delta):
+            if any("You are a delegated child worker" in m.content for m in messages):
+                self.child_calls += 1
+                if self.child_calls == 2:
+                    return reply(calls=[ToolCall("code", "file_write", {"path": "index.html", "text": "new version"})])
+                if self.child_calls == 4:
+                    self.evidence_id = next(
+                        e.id
+                        for e in app.events(browser.branch)
+                        if e.kind == "tool.returned" and e.payload.get("call_id") == "check-3"
+                    )
+                    checkpoint = {
+                        "state": "Search returned two rows",
+                        "evidence_event_ids": [self.evidence_id],
+                        "next_steps": "Check stock",
+                    }
+                    return reply(calls=[ToolCall("checkpoint", "task_checkpoint", checkpoint)])
+                expression = {1: "checkOldPage()", 3: "checkSearch()"}.get(self.child_calls, "checkStock()")
+                args = {"action": "evaluate", "value": expression}
+                return reply(calls=[ToolCall(f"check-{self.child_calls}", "browser_action", args)])
+            self.parent_calls += 1
+            if self.parent_calls == 1:
+                task = {
+                    "id": "page",
+                    "instruction": "Implement the page and verify search and stock",
+                    "files": [{"path": "index.html", "purpose": "page"}],
+                    "tools": ["file_write", "browser_action"],
+                }
+                return reply(calls=[ToolCall("plan", "task_plan", {"interfaces": "", "tasks": [task]})])
+            if self.parent_calls == 2:
+                return reply(calls=[ToolCall("child", "agent_task", {"task_id": "page"})])
+            assert all(value in messages[-1].content for value in ("browser_observations", "checkSearch", "checkStock"))
+            return reply("Search evidence received; stock remains unresolved")
+
+    provider = Provider()
+    app = build_application(Settings(tmp_path), provider)
+    browser = Browser()
+    app.runner.registry.tools["browser_action"] = browser
+    try:
+        result = asyncio.run(app.run("Build and check the page"))
+        assert result.status == "finished"
+        child = app.report(result.branch_id)["children"][0]
+        assert child["result"]["status"] == "stopped"
+        assert child["acceptance"] == "not_independently_verified"
+        assert child["handoff"]["evidence_event_ids"] == [provider.evidence_id]
+        assert child["working_state"]["recovery"]["paused"]
+        observations = child["working_state"]["browser_observations"]
+        assert [(item["expression"], item["observed"]) for item in observations] == [
+            ("checkSearch()", '{"rows": 2}'),
+            ("checkStock()", "false"),
+        ]
+        assert observations[0]["event_id"] == provider.evidence_id
+        child_events = app.events(child["branch_id"])
+        source = next(e for e in child_events if e.id == observations[0]["event_id"])
+        assert json.loads(source.payload["content"])["evaluation"] == {"rows": 2}
+        assert any(e.kind == "tool.returned" and '"evaluation": "stale"' in e.payload["content"] for e in child_events)
+        assert provider.parent_calls == 3
+    finally:
+        app.close()
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [

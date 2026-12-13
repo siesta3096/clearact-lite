@@ -6,7 +6,7 @@ from collections.abc import Callable
 from dataclasses import asdict
 
 from clearact_lite.context.builder import ContextBuilder
-from clearact_lite.core.contracts import BranchInfo, Event, RunResult
+from clearact_lite.core.contracts import BranchInfo, BranchUpdates, Event, RunResult
 from clearact_lite.core.ports import BrowserPort, Delta, EventStore, MCPPort, ModelProvider, SnapshotStore
 from clearact_lite.runtime.runner import ExecutionContext, Runner
 from clearact_lite.settings import Settings
@@ -160,6 +160,27 @@ class Application:
                 if child_event.kind in {"file.written", "file.restored"}
             ],
         }
+
+    def branch_updates(self, branch_id: str, after_event: int) -> BranchUpdates:
+        # Read all projections up to the same boundary so concurrent writers cannot skip an event.
+        through_event = self.store.latest_event_id()
+        events = self.store.events(branch_id, after_event=after_event, through_event=through_event)
+        children = self.store.events(branch_id, through_event=through_event, kinds=("agent.started",))
+        child_changes = sorted(
+            (
+                change
+                for child in {event.payload["branch_id"] for event in children}
+                for change in self.store.events(
+                    child,
+                    after_event=after_event,
+                    through_event=through_event,
+                    kinds=("file.written", "file.restored"),
+                )
+            ),
+            key=lambda event: event.id,
+        )
+        cursor = max(after_event, events[-1].id if events else 0, child_changes[-1].id if child_changes else 0)
+        return BranchUpdates(branch_id, cursor, events, child_changes)
 
     def close(self) -> None:
         if self._task is not None:
