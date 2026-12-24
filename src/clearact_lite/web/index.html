@@ -56,7 +56,11 @@
           <textarea id="goal" rows="2" placeholder="告诉 ClearAct，你希望完成什么…" required></textarea>
           <div class="composer-bar"><div class="composer-left"><button id="attach-files" class="attach-button" type="button" aria-label="上传附件" title="上传文件，也可拖放或粘贴"><span aria-hidden="true">＋</span></button><input id="file-input" type="file" multiple hidden><button id="workspace-trigger" type="button" class="workspace-button"><span aria-hidden="true">▱</span><span id="workspace-short">工作区</span></button></div><div class="composer-right"><span class="keyboard-hint">Enter 发送</span><button id="send" type="submit" class="primary send-button">发送 <span aria-hidden="true">↑</span></button></div></div>
         </form>
-        <div class="composer-footnote"><span id="model-caption">正在读取模型设置</span><span>结果请以实际文件与核验为准</span></div>
+        <div class="composer-footnote">
+          <span id="model-caption">正在读取模型设置</span>
+          <label id="desktop-option"><input type="checkbox" id="desktop-control" disabled autocomplete="off" aria-describedby="desktop-disclosure">本轮桌面控制</label>
+        </div>
+        <div id="desktop-disclosure" class="hidden" role="status"></div>
       </div>
     </main>
     <aside id="inspector" class="inspector hidden" aria-label="执行记录">

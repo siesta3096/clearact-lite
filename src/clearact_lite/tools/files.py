@@ -1,8 +1,11 @@
 import json
+import os
 
-from clearact_lite.core.contracts import TextRange, ToolResult, ToolSpec
+from clearact_lite.core.contracts import FileWrite, ToolResult, ToolSpec
 from clearact_lite.core.ports import ToolContext
+from clearact_lite.storage.inputs import read_path
 from clearact_lite.storage.snapshots import digest, workspace_path
+from clearact_lite.tools.reading import read_page
 
 
 def object_schema(properties: dict, required: list[str]) -> dict:
@@ -12,7 +15,8 @@ def object_schema(properties: dict, required: list[str]) -> dict:
 class ReadFile:
     spec = ToolSpec(
         "file_read",
-        "Read UTF-8 text. offset/limit count characters, not lines; offset starts at zero. "
+        "Read UTF-8 text in the workspace or an exact absolute path supplied by the user this turn. "
+        "offset/limit count characters, not lines; offset starts at zero. "
         "Use returned next_offset for the next non-overlapping range; eof=true means end of text.",
         object_schema(
             {
@@ -25,10 +29,27 @@ class ReadFile:
     )
 
     async def execute(self, arguments: dict, context: ToolContext) -> ToolResult:
-        path = workspace_path(context.workspace, arguments["path"])
+        path = read_path(context.workspace, arguments["path"], context.input_files)
         content = path.read_text(encoding="utf-8")
-        offset, limit = arguments.get("offset", 0), arguments.get("limit", 6000)
-        return ToolResult(TextRange.read(content, offset, limit).to_tool_text())
+        return read_page(content, arguments, os.path.normcase(path), context.tool_result_chars)
+
+
+def write_text(context, path, text, *, edit_path=None):
+    written = context.snapshots.write_text(path, text, context.emit)
+    data = text.encode("utf-8")
+    write = FileWrite(path.relative_to(context.workspace.resolve()).as_posix(), digest(data), written is not None)
+    notice = (
+        "Unchanged. Identical bytes, no write performed. If a requested change is missing, "
+        "use file_edit to replace the exact passage. If already satisfied, finish without repeating."
+    )
+    if edit_path is not None:
+        receipt = {"path": edit_path, "bytes": len(data), "sha256": write.sha256}
+        if not write.changed:
+            receipt["notice"] = notice
+        content = json.dumps(receipt)
+    else:
+        content = f"{written or notice}; UTF-8 bytes={len(data)}; sha256={write.sha256}"
+    return ToolResult(content, write=write)
 
 
 class WriteFile:
@@ -40,9 +61,7 @@ class WriteFile:
 
     async def execute(self, arguments: dict, context: ToolContext) -> ToolResult:
         path = workspace_path(context.workspace, arguments["path"])
-        written = context.snapshots.write_text(path, arguments["text"], context.emit)
-        data = arguments["text"].encode("utf-8")
-        return ToolResult(f"{written}; UTF-8 bytes={len(data)}; sha256={digest(data)}")
+        return write_text(context, path, arguments["text"])
 
 
 class DeliverFile:
@@ -115,7 +134,7 @@ class EditFile:
         "Use mode append with expected_bytes (UTF-8 bytes from file_list or this tool). "
         "Append adds bytes at EOF, not inside a closed HTML/script tag; use a separate source file or replace "
         "at the intended insertion point when needed. "
-        "Use replace with old_text (must occur exactly once). Each complete call saves a snapshot. "
+        "Use replace with old_text (must occur exactly once). Changes save a snapshot. "
         "Return bytes/hash for the next chunk; truncated calls are never applied.",
         object_schema(
             {
@@ -131,8 +150,6 @@ class EditFile:
     )
 
     async def execute(self, arguments: dict, context: ToolContext) -> ToolResult:
-        import json
-
         path = workspace_path(context.workspace, arguments["path"])
         before = path.read_bytes() if path.exists() else b""
         if "expected_sha256" in arguments and digest(before) != arguments["expected_sha256"]:
@@ -149,6 +166,4 @@ class EditFile:
             if not old or source.count(old) != 1:
                 raise ValueError("Replace requires old_text occurring exactly once in current file")
             text = source.replace(old, arguments["text"], 1)
-        context.snapshots.write_text(path, text, context.emit)
-        content = text.encode("utf-8")
-        return ToolResult(json.dumps({"path": arguments["path"], "bytes": len(content), "sha256": digest(content)}))
+        return write_text(context, path, text, edit_path=arguments["path"])

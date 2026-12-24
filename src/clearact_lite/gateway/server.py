@@ -7,6 +7,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from fastapi import FastAPI, Query, Request, UploadFile
+from fastapi import Path as PathParam
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -100,7 +101,7 @@ def create_app(
 
     @app.post("/api/runs", status_code=202)
     async def run(body: RunRequest):
-        branch = app.state.service.start(body.prompt, body.branch_id, body.attachment_ids)
+        branch = app.state.service.start(body.prompt, body.branch_id, body.attachment_ids, desktop=body.desktop)
         return {"schema_version": 1, "branch_id": branch}
 
     @app.post("/api/stop")
@@ -188,6 +189,11 @@ def create_app(
         service.application.restore(branch_id, body.event_id)
         service.publish("state", {"reason": "file_restored"})
         return {"schema_version": 1, "restored": True}
+
+    @app.get("/api/branches/{branch_id}/captures/{event_id}")
+    async def desktop_image(branch_id: str, event_id: int = PathParam(ge=1, le=2**63 - 1)):
+        data = app.state.service.application.desktop_image(branch_id, event_id)
+        return Response(data, media_type="image/png", headers={"Cross-Origin-Resource-Policy": "same-origin"})
 
     @app.get("/api/branches/{branch_id}/files/{event_id}")
     async def download(branch_id: str, event_id: int):

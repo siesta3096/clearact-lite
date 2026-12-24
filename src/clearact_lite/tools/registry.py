@@ -1,5 +1,6 @@
 import json
 import re
+from contextlib import contextmanager
 
 from jsonschema import Draft202012Validator, ValidationError
 
@@ -12,12 +13,25 @@ class ToolRegistry:
         self.resources = resources or []
         self.tools: dict[str, Tool] = {}
         for tool in tools:
-            if re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", tool.spec.name) is None:
-                raise ValueError(f"Invalid function name: {tool.spec.name}")
-            if tool.spec.name in self.tools:
-                raise ValueError(f"Duplicate tool: {tool.spec.name}")
-            Draft202012Validator.check_schema(tool.spec.parameters)
-            self.tools[tool.spec.name] = tool
+            self._register(tool)
+
+    def _register(self, tool: Tool):
+        if re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", tool.spec.name) is None:
+            raise ValueError(f"Invalid function name: {tool.spec.name}")
+        if tool.spec.name in self.tools:
+            raise ValueError(f"Duplicate tool: {tool.spec.name}")
+        Draft202012Validator.check_schema(tool.spec.parameters)
+        self.tools[tool.spec.name] = tool
+
+    @contextmanager
+    def temporary(self, tool: Tool | None):
+        if tool is not None:
+            self._register(tool)
+        try:
+            yield
+        finally:
+            if tool is not None:
+                del self.tools[tool.spec.name]
 
     def specs(self) -> list[ToolSpec]:
         return [tool.spec for tool in self.tools.values()]
@@ -51,6 +65,12 @@ class ToolRegistry:
                 kind = "deterministic"
             elif isinstance(exc, TimeoutError | ConnectionError) or "Timeout" in type(exc).__name__:
                 kind = "transient"
+            elif name == "file_edit" and isinstance(exc, ValueError):
+                kind = "deterministic"
+            elif name in {"file_read", "document_read"} and isinstance(
+                exc, ValueError | IsADirectoryError | PermissionError | IndexError
+            ):
+                kind = "deterministic"
             elif name == "browser_action" and arguments.get("action") == "evaluate":
                 first_line = str(exc).splitlines()[0] if str(exc) else ""
                 if any(tag in first_line for tag in ("TypeError:", "ReferenceError:", "SyntaxError:")):

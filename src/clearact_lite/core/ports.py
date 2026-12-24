@@ -41,9 +41,11 @@ class EventStore(Protocol):
 
 
 class SnapshotStore(Protocol):
-    def write_text(self, path: Path, text: str, emit: Emit) -> str: ...
+    """Text writes return None when the file already contains the requested bytes."""
 
-    def write_bytes(self, path: Path, data: bytes, emit: Emit, *, text_preview: bool = False) -> str: ...
+    def write_text(self, path: Path, text: str, emit: Emit) -> str | None: ...
+
+    def write_bytes(self, path: Path, data: bytes, emit: Emit, *, text_preview: bool = False) -> str | None: ...
 
     def restore(self, change: dict[str, Any], emit: Emit) -> None: ...
 
@@ -54,6 +56,8 @@ class ToolContext(Protocol):
     store: EventStore
     snapshots: SnapshotStore
     emit: Emit
+    input_files: tuple[Path, ...]
+    tool_result_chars: int
 
 
 class Tool(Protocol):

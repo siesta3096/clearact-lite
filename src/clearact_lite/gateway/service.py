@@ -39,6 +39,7 @@ class GatewayService:
         self.application = self._build(settings)
         self.task: asyncio.Task | None = None
         self.active_branch: str | None = None
+        self.desktop_active = False
         self.sequence = 0
         self.frames: deque[dict] = deque(maxlen=1000)
         self.changed = asyncio.Event()
@@ -84,6 +85,9 @@ class GatewayService:
             "sequence": self.sequence,
             "last_error": self.last_error,
             "mode": "red",
+            "desktop_available": self.application.desktop_available,
+            "desktop_default": self.application.desktop_default,
+            "desktop_active": self.desktop_active,
             "mcp_servers": self.application.mcp_status(),
             "upload_limit_bytes": self.upload_limit_bytes,
         }
@@ -112,8 +116,13 @@ class GatewayService:
         self.publish("state", {"reason": "settings_changed"})
         return self.state()
 
-    def start(self, prompt: str, branch_id: str | None, attachment_ids: list[str] | None = None) -> str:
+    def start(
+        self, prompt: str, branch_id: str | None, attachment_ids: list[str] | None = None,
+        *, desktop: bool | None = None,
+    ) -> str:
         self.require_idle()
+        if desktop and not self.application.desktop_available:
+            raise ValueError("桌面控制需要 Windows 和 desktop 可选依赖")
         if not prompt.strip():
             raise ValueError("请先输入任务")
         for upload_id in attachment_ids or []:
@@ -122,6 +131,7 @@ class GatewayService:
             self.application.events(branch_id)
         branch_id = branch_id or self.application.fork()
         self.active_branch, self.last_error = branch_id, None
+        self.desktop_active = self.application.desktop_default if desktop is None else desktop
         self.started.clear()
 
         def observed(event):
@@ -137,12 +147,14 @@ class GatewayService:
                     observed,
                     lambda text: self.publish("delta", {"branch_id": branch_id, "text": text}),
                     attachment_ids=attachment_ids,
+                    desktop=desktop,
                 )
             except Exception as exc:
                 self.last_error = f"{type(exc).__name__}: {exc}"
                 self.publish("error", {"branch_id": branch_id, "message": self.last_error})
             finally:
                 self.active_branch, self.task = None, None
+                self.desktop_active = False
                 self.publish("state", {"reason": "run_ended"})
 
         self.task = asyncio.create_task(execute())

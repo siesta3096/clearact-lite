@@ -6,10 +6,12 @@ from collections.abc import Callable
 from dataclasses import asdict
 
 from clearact_lite.context.builder import ContextBuilder
-from clearact_lite.core.contracts import BranchInfo, BranchUpdates, Event, RunResult
-from clearact_lite.core.ports import BrowserPort, Delta, EventStore, MCPPort, ModelProvider, SnapshotStore
+from clearact_lite.core.contracts import BranchInfo, BranchUpdates, Event, ImageReference, RunResult
+from clearact_lite.core.ports import BrowserPort, Delta, EventStore, MCPPort, ModelProvider, SnapshotStore, Tool
 from clearact_lite.runtime.runner import ExecutionContext, Runner
 from clearact_lite.settings import Settings
+from clearact_lite.storage.captures import read_capture
+from clearact_lite.storage.inputs import named_files
 from clearact_lite.storage.lease import workspace_lease
 from clearact_lite.storage.snapshots import digest, workspace_path
 from clearact_lite.storage.uploads import UploadStore
@@ -26,6 +28,9 @@ class Application:
         tools: ToolRegistry,
         browser: BrowserPort | None = None,
         mcp: MCPPort | None = None,
+        *,
+        desktop_factory: Callable[[], Tool] | None = None,
+        desktop_default: bool = False,
     ):
         self.settings, self.store, self.snapshots = settings, store, snapshots
         self.runner = Runner(
@@ -42,7 +47,13 @@ class Application:
         )
         self._task: asyncio.Task | None = None
         self._browser, self._mcp, self._tools = browser, mcp, tools
+        self._desktop_factory = desktop_factory
+        self.desktop_default = desktop_default and desktop_factory is not None
         self.uploads = UploadStore(settings.workspace)
+
+    @property
+    def desktop_available(self) -> bool:
+        return self._desktop_factory is not None
 
     def _emit(self, branch_id: str, listener: Callable[[Event], None] | None = None):
         def emit(kind: str, payload: dict) -> Event:
@@ -63,24 +74,36 @@ class Application:
         on_event: Callable[[Event], None] | None = None,
         on_delta: Delta | None = None,
         attachment_ids: list[str] | None = None,
+        *,
+        desktop: bool | None = None,
     ) -> RunResult:
         if not prompt.strip():
             raise ValueError("Prompt must not be empty")
         if self._task is not None:
             raise RuntimeError("This application already has an active run")
+        if desktop is None:
+            desktop = self.desktop_default
+        if desktop and not self.desktop_available:
+            raise ValueError("桌面控制需要 Windows 和 desktop 可选依赖")
+        desktop_tool = self._desktop_factory() if desktop else None
         attachments = [self.uploads.get(upload_id) for upload_id in attachment_ids or []]
-        with workspace_lease(self.settings.workspace / ".clearact"):
+        with workspace_lease(self.settings.workspace / ".clearact"), self._tools.temporary(desktop_tool):
             branch_id = branch_id or self.store.fork()
+            workspace = self.settings.workspace.resolve()
+            inputs = named_files(prompt) + tuple(workspace / f["path"] for f in attachments)
             context = ExecutionContext(
-                self.settings.workspace.resolve(),
+                workspace,
                 branch_id,
                 self.store,
                 self.snapshots,
                 self._emit(branch_id, on_event),
+                input_files=inputs,
+                tool_result_chars=self.settings.tool_result_chars,
             )
             context.emit(
                 "run.configuration",
                 {
+                    "workspace": str(workspace),
                     "model": self.settings.model,
                     "base_url": self.settings.base_url,
                     "context_tokens": self.settings.context_tokens,
@@ -93,6 +116,8 @@ class Application:
                     "compact_threshold": self.settings.compact_threshold,
                     "compact_target": self.settings.compact_target,
                     "auto_continue": self.settings.auto_continue,
+                    "desktop": desktop,
+                    "input_files": [str(path) for path in inputs],
                 },
             )
             if attachments:
@@ -125,6 +150,14 @@ class Application:
             for branch in self.store.branches()
             if not any(e.kind == "agent.identity" for e in self.events(branch.id))
         ]
+
+    def desktop_image(self, branch_id: str, event_id: int) -> bytes:
+        receipts = self.store.events(
+            branch_id, after_event=event_id - 1, through_event=event_id, kinds=("tool.returned",)
+        )
+        if not receipts or not receipts[0].payload.get("image"):
+            raise ValueError("此分支的该条记录没有桌面画面")
+        return read_capture(self.settings.workspace, ImageReference(**receipts[0].payload["image"]))
 
     def artifact(self, branch_id: str, event_id: int) -> tuple[str, bytes]:
         event = next((e for e in self.events(branch_id) if e.id == event_id), None)

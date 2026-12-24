@@ -1,6 +1,6 @@
 """HTTP v1 input schemas; domain results reuse core contracts."""
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 
 
 class RequestModel(BaseModel):
@@ -11,6 +11,7 @@ class RunRequest(RequestModel):
     prompt: str = Field(min_length=1, max_length=100000)
     branch_id: str | None = None
     attachment_ids: list[str] = Field(default_factory=list)
+    desktop: StrictBool | None = None
 
 
 class BrowserRequest(RequestModel):

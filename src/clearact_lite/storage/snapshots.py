@@ -41,12 +41,14 @@ class FileSnapshots:
         self.root = self.workspace / ".clearact" / "snapshots"
         self.root.mkdir(parents=True, exist_ok=True)
 
-    def write_text(self, path: Path, text: str, emit: Emit) -> str:
+    def write_text(self, path: Path, text: str, emit: Emit) -> str | None:
         return self.write_bytes(path, text.encode("utf-8"), emit, text_preview=True)
 
-    def write_bytes(self, path: Path, data: bytes, emit: Emit, *, text_preview: bool = False) -> str:
+    def write_bytes(self, path: Path, data: bytes, emit: Emit, *, text_preview: bool = False) -> str | None:
         path = workspace_path(self.workspace, str(path))
         before = path.read_bytes() if path.exists() else None
+        if text_preview and before == data:
+            return None
         after = data
         before_hash = digest(before) if before is not None else None
         if before is not None:

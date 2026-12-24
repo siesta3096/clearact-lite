@@ -18,6 +18,7 @@ const recordLabels = {
   "reliability.diagnosing": "诊断问题", "reliability.blocked": "无变化失败已拦截", "reliability.paused": "保存断点并暂停",
   "reliability.resolved": "修复证据", "reliability.resumed": "用户要求续跑",
 };
+toolNames.desktop_action = "操作 Windows 桌面";
 
 function el(tag, className = "", text = "") {
   const node = document.createElement(tag);
@@ -52,6 +53,8 @@ function showStage(event) {
   Object.assign(labels, { "reliability.diagnosing": "失败重复，正在诊断", "reliability.blocked": "已阻止原样失败的操作", "reliability.paused": "补救预算已用完，断点已保存", "reliability.resolved": "已记录修复证据", "reliability.resumed": "按用户要求继续诊断" });
   if (event.kind === "tool.started" && event.payload.executed === false) labels[event.kind] = "操作未执行：需要改变方法";
   if (event.kind === "reliability.diagnosing" && event.payload.reason === "unchanged_successful_observation") labels[event.kind] = "检查结果反复不变，需要改变方法";
+  if (event.kind === "reliability.diagnosing" && event.payload.reason === "already_read_range") labels[event.kind] = "正在重复读取已有内容";
+  if (event.kind === "reliability.blocked" && event.payload.reason === "unresolved_input") labels[event.kind] = "指定文件尚未读到，已拦下其他查找";
   if (event.kind === "run.ended" && event.payload.error?.startsWith("Recovery paused:")) labels[event.kind] = "无法继续推进，断点已保存";
   if (event.kind === "agent.progress") labels[event.kind] = `子代理 ${event.payload.task_id}：${toolNames[event.payload.name] || event.payload.kind}`;
   if (labels[event.kind] && event.id > ui.history.stageId) {
@@ -63,8 +66,19 @@ function timeLabel(value) {
   return value ? new Date(value).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "新话题";
 }
 
+function desktopStatus() {
+  const enabled = $("#desktop-control").checked;
+  $("#desktop-disclosure").classList.toggle("hidden", !enabled);
+  if (enabled) {
+    const host = new URL(ui.state.settings.base_url).host;
+    $("#desktop-disclosure").textContent = `可操作真实键鼠。窗口画面保存在本地，并按需发送至模型服务 ${host}。`;
+  } else $("#desktop-disclosure").textContent = "";
+}
+$("#desktop-control").addEventListener("change", desktopStatus);
+
 function setButtons() {
   const active = running();
+  $("#desktop-control").disabled = active || ui.busy || !ui.state?.desktop_available;
   $("#send").disabled = active || ui.busy || ui.uploading || !ui.state;
   $("#goal").disabled = active;
   for (const id of ["settings-trigger", "workspace-trigger", "choose-workspace", "fork-topic"]) {
@@ -105,8 +119,16 @@ async function refreshState() {
   if (request < ui.stateApplied) return;
   ui.stateApplied = request;
   const previousWorkspace = ui.state?.settings.workspace;
+  const previousDesktop = ui.state?.desktop_active;
   ui.state = state;
   const workspaceChanged = previousWorkspace && previousWorkspace !== ui.state.settings.workspace;
+  const desktop = $("#desktop-control");
+  if (state.active_branch) desktop.checked = state.desktop_active;
+  else if (!previousWorkspace || workspaceChanged || previousDesktop) desktop.checked = false;
+  $("#desktop-option").title = state.desktop_available
+    ? "仅允许本轮任务查看前台窗口并操作 Windows 桌面"
+    : '需要 Windows。请在项目目录运行 python -m pip install -e ".[desktop]"，然后重启工作台';
+  desktopStatus();
   if (workspaceChanged) {
     ui.attachments = [];
     if (typeof renderAttachments === "function") renderAttachments();
@@ -143,9 +165,20 @@ async function forkAt(eventId = null) {
 function renderMessages(events, latest) {
   const target = $("#messages");
   target.replaceChildren();
+  const skipped = new Set(events.filter((event) => event.kind === "tool.returned" && event.payload.executed === false)
+    .map((event) => event.payload.call_id));
   let attached = null;
   for (const event of events) {
     if (event.kind === "attachment.linked") { attached = event.payload; continue; }
+    if (event.kind === "reliability.paused" && event.payload.input_name) {
+      const pause = el("article", "message assistant input-paused");
+      pause.setAttribute("role", "status");
+      const body = el("div", "message-body");
+      body.append(el("div", "message-label", "文件读取已暂停"), el("div", "message-text", event.payload.reason));
+      pause.append(el("div", "avatar", "！"), body);
+      target.append(pause);
+      continue;
+    }
     const message = event.payload;
     if (event.kind !== "message" || !["user", "assistant"].includes(message.role)) continue;
     const article = el("article", "message " + message.role);
@@ -166,7 +199,9 @@ function renderMessages(events, latest) {
     }
     if (message.tool_calls?.length) {
       const details = el("details", "message-tools");
-      details.append(el("summary", "", "使用工具：" + message.tool_calls.map((c) => toolNames[c.name] || c.name).join("、")));
+      const names = message.tool_calls.map((call) =>
+        (toolNames[call.name] || call.name) + (skipped.has(call.id) ? "（未执行）" : ""));
+      details.append(el("summary", "", "工具请求 · " + names.join("、")));
       details.append(el("pre", "", JSON.stringify(message.tool_calls, null, 2)));
       body.append(details);
     } else {
@@ -245,10 +280,28 @@ function renderRecords() {
   for (const event of pending) {
     const detail = el("details", "record");
     detail.dataset.eventId = String(event.id);
-    const summary = el("summary", "", `${recordLabels[event.kind]}${event.payload.name ? " · " + (toolNames[event.payload.name] || event.payload.name) : ""}`);
+    const title = event.kind === "reliability.blocked" && event.payload.reason === "unresolved_input"
+      ? "指定文件未读到，已拦下其他查找" : recordLabels[event.kind];
+    const summary = el("summary", "", `${title}${event.payload.name ? " · " + (toolNames[event.payload.name] || event.payload.name) : ""}`);
     summary.append(el("small", "", `#${event.id} · ${timeLabel(event.created_at)}`));
     detail.append(summary);
     const data = { ...event.payload };
+    if (event.kind === "tool.returned" && data.image) {
+      summary.prepend("桌面画面 · ");
+      detail.addEventListener("toggle", () => {
+        if (!detail.open || detail.querySelector("img")) return;
+        const link = el("a", "desktop-preview");
+        link.href = `/api/branches/${encodeURIComponent(event.branch_id)}/captures/${event.id}`;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        const image = el("img");
+        image.alt = `前台窗口 · ${data.image.width} × ${data.image.height}`;
+        image.addEventListener("error", () => link.replaceWith(el("p", "", "本地画面缺失或已变化。")));
+        image.src = link.href;
+        link.append(image);
+        summary.after(link);
+      });
+    }
     // Raw responses remain downloadable; keep the inspector readable.
     if (data.raw_response) data.raw_response = "完整原始响应保存在下载记录中";
     detail.append(el("pre", "", event.kind === "file.written" ? event.payload.diff || "内容未发生变化" : JSON.stringify(data, null, 2)));
@@ -289,6 +342,8 @@ function applyReportUpdates(history, updates) {
   $("#conversation").classList.remove("hidden");
   const messages = updates.events.filter((event) =>
     ["attachment.linked", "run.started", "model.partial"].includes(event.kind) ||
+    event.kind === "reliability.paused" && event.payload.input_name ||
+    event.kind === "tool.returned" && event.payload.executed === false ||
     event.kind === "message" && ["user", "assistant"].includes(event.payload.role)
   );
   const run = updates.events.findLast((event) => event.kind === "run.ended");
@@ -340,6 +395,10 @@ async function loadReport() {
 }
 
 function switchTopicView(branch) {
+  if (!running()) {
+    $("#desktop-control").checked = false;
+    desktopStatus();
+  }
   ui.branch = branch;
   ui.history = { cursor: 0, messages: [], run: null, artifacts: new Map(), records: [], stageId: 0, request: null, dirty: false };
   clearTimeout(ui.refresh);
@@ -470,7 +529,10 @@ $("#run-form").addEventListener("submit", async (event) => {
   notice();
   setButtons();
   try {
-    const data = await api("/api/runs", { prompt, branch_id: ui.branch, attachment_ids: ui.attachments.map((f) => f.id) });
+    const data = await api("/api/runs", { prompt, branch_id: ui.branch,
+      desktop: $("#desktop-control").checked, attachment_ids: ui.attachments.map((f) => f.id) });
+    $("#desktop-control").checked = false;
+    desktopStatus();
     ui.attachments = [];
     if (typeof renderAttachments === "function") renderAttachments();
     $("#goal").value = "";

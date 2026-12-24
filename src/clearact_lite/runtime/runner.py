@@ -58,6 +58,8 @@ class ExecutionContext:
     store: EventStore
     snapshots: SnapshotStore
     emit: Emit
+    input_files: tuple[Path, ...] = ()
+    tool_result_chars: int = 6000
 
 
 class Runner:
@@ -95,7 +97,9 @@ class Runner:
                 Message(
                     "system",
                     SYSTEM + f" Workspace root: {context.workspace}. "
-                    "Use workspace-relative file paths, including browser_open for local HTML.",
+                    "Use workspace-relative paths except for exact user-named read-only inputs. "
+                    "Keep the current user goal. If an input cannot be read, explain how to supply it. "
+                    "Do not substitute unrelated workspace files.",
                 ).to_dict(),
             )
         context.emit("message", Message("user", prompt).to_dict())
@@ -221,7 +225,7 @@ class Runner:
                             "tool.returned",
                             {
                                 "call_id": call.id,
-                                **asdict(result),
+                                **result.to_dict(),
                                 "executed": blocked is None,
                             },
                         )
@@ -231,7 +235,9 @@ class Runner:
                             content += "\n" + notice
                         if result.is_error or recovery.state.started_at:
                             content += f"\n[Tool receipt: event_id={receipt.id}; executed={blocked is None}]"
-                        context.emit("message", Message("tool", content, tool_call_id=call.id).to_dict())
+                        context.emit(
+                            "message", Message("tool", content, tool_call_id=call.id, image=result.image).to_dict()
+                        )
                         pending.pop(0)
         except asyncio.CancelledError as exc:
             status, error = "stopped", "Execution cancelled; no tool calls will be replayed"
@@ -242,7 +248,10 @@ class Runner:
             status, error = "context_limit", str(exc)
         except RecoveryExhausted as exc:
             status, error = "stopped", f"Recovery paused: {exc}"
-            context.emit("reliability.paused", {"reason": str(exc), "state": asdict(recovery.state)})
+            pause = {"reason": str(exc), "state": asdict(recovery.state)}
+            if recovery.paused_input:
+                pause["input_name"] = recovery.paused_input
+            context.emit("reliability.paused", pause)
             context.emit(
                 "task.checkpoint",
                 {

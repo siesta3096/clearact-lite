@@ -19,13 +19,23 @@ def request_footprint(messages, tools, model_key="") -> RequestFootprint:
     )
 
 
+def image_allowance(messages) -> int:
+    # Local VLMs have different patch sizes. Reserve a 16px grid plus message framing per image.
+    return sum(
+        math.ceil(m.image.width / 16) * math.ceil(m.image.height / 16) + 256
+        for m in messages
+        if m.image is not None
+    )
+
+
 def estimate_input(events, messages, tools, model_key="") -> tuple[int, dict]:
     footprint = request_footprint(messages, tools, model_key)
     encoded = json.dumps(
         {"messages": [m.to_dict() for m in messages], "tools": [vars(t) for t in tools]}, ensure_ascii=False
     )
     raw_bytes = len(encoded.encode("utf-8"))
-    bound = raw_bytes + 128 * (len(messages) + len(tools))
+    images = image_allowance(messages)
+    bound = raw_bytes + 128 * (len(messages) + len(tools)) + images
     details = {
         "request_footprint": asdict(footprint),
         "projection_utf8_bytes": raw_bytes,
@@ -33,6 +43,8 @@ def estimate_input(events, messages, tools, model_key="") -> tuple[int, dict]:
         "estimator": "utf8_bound_without_matching_measurement",
         "measurement_event_id": None,
     }
+    if images:
+        details["estimated_image_tokens"] = images
     projections = {e.id: e.payload for e in events if e.kind == "context.projected"}
     for event in reversed(events):
         if event.kind != "model.returned":
@@ -52,14 +64,14 @@ def estimate_input(events, messages, tools, model_key="") -> tuple[int, dict]:
             and measured.message_hashes
             and projection.get("transient_tail_hash") == measured.message_hashes[-1]
         ):
-            # The one-shot output-limit notice disappears after a complete reply.
+            # One-shot capacity or long-read notices disappear after a complete reply.
             # Retain its measured cost in the upper estimate; do not subtract tokens.
             count -= 1
             matched = footprint.message_hashes[:count] == measured.message_hashes[:count]
         if measured.model_key != footprint.model_key or measured.tools_hash != footprint.tools_hash or not matched:
             continue
         additions = messages[count:]
-        extra = 0
+        extra = image_allowance(additions)
         for index, message in enumerate(additions):
             output = event.payload.get("usage", {}).get("output_tokens")
             if (

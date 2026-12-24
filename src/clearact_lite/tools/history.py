@@ -1,8 +1,9 @@
 import json
 
-from clearact_lite.core.contracts import TextRange, ToolResult, ToolSpec
+from clearact_lite.core.contracts import ToolResult, ToolSpec
 from clearact_lite.core.ports import ToolContext
 from clearact_lite.tools.files import object_schema
+from clearact_lite.tools.reading import read_page
 
 
 class ReadHistory:
@@ -51,5 +52,5 @@ class ReadHistory:
                 content = json.dumps(event.payload, ensure_ascii=False)
         else:
             content = json.dumps([{"id": e.id, "kind": e.kind, "role": e.payload.get("role")} for e in events])
-        offset, limit = arguments.get("offset", 0), arguments.get("limit", 6000)
-        return ToolResult(TextRange.read(content, offset, limit).to_tool_text())
+        source = f"{branch}:{arguments.get('event_id', 'index')}"
+        return read_page(content, arguments, source, context.tool_result_chars)

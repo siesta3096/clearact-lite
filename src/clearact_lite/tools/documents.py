@@ -1,11 +1,13 @@
 import asyncio
 import json
+import os
 from pathlib import Path
 
 from clearact_lite.core.contracts import ToolResult, ToolSpec
 from clearact_lite.core.ports import ToolContext
-from clearact_lite.storage.snapshots import workspace_path
+from clearact_lite.storage.inputs import read_path
 from clearact_lite.tools.files import object_schema
+from clearact_lite.tools.reading import read_page
 
 
 def extract_document(path: Path, page: int | None, sheet: str | None) -> str:
@@ -45,7 +47,8 @@ def extract_document(path: Path, page: int | None, sheet: str | None) -> str:
 class ReadDocument:
     spec = ToolSpec(
         "document_read",
-        "Extract PDF/DOCX/XLSX text or formulas, paginated by characters. "
+        "Read PDF/DOCX/XLSX in the workspace or an exact absolute file path supplied by the user this turn. "
+        "For more characters use next_offset until eof. "
         "PDF page is 1-based; spreadsheets accept an optional sheet name. Scanned PDFs need OCR.",
         object_schema(
             {
@@ -60,17 +63,9 @@ class ReadDocument:
     )
 
     async def execute(self, arguments: dict, context: ToolContext) -> ToolResult:
-        path = workspace_path(context.workspace, arguments["path"])
-        text = await asyncio.to_thread(extract_document, path, arguments.get("page"), arguments.get("sheet"))
-        offset, limit = arguments.get("offset", 0), arguments.get("limit", 6000)
-        return ToolResult(
-            json.dumps(
-                {
-                    "path": arguments["path"],
-                    "characters": len(text),
-                    "offset": offset,
-                    "text": text[offset : offset + limit],
-                },
-                ensure_ascii=False,
-            )
-        )
+        path = read_path(context.workspace, arguments["path"], context.input_files)
+        page = arguments.get("page") if path.suffix.lower() == ".pdf" else None
+        sheet = arguments.get("sheet") if path.suffix.lower() in {".xlsx", ".xlsm"} else None
+        text = await asyncio.to_thread(extract_document, path, page, sheet)
+        source = json.dumps([os.path.normcase(path), page, sheet], ensure_ascii=False)
+        return read_page(text, arguments, source, context.tool_result_chars, document=True)

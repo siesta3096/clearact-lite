@@ -20,20 +20,35 @@ class ToolCall:
 
 
 @dataclass(frozen=True)
+class ImageReference:
+    """A PNG in the workspace's private capture store. Pixels never enter the event journal."""
+
+    sha256: str
+    width: int
+    height: int
+
+
+@dataclass(frozen=True)
 class Message:
     role: Role
     content: str = ""
     tool_calls: tuple[ToolCall, ...] = ()
     tool_call_id: str | None = None
     reasoning_content: str | None = None
+    image: ImageReference | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        if self.image is None:
+            data.pop("image")
+        return data
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> Message:
         data = dict(value)
         data["tool_calls"] = tuple(ToolCall(**call) for call in data.get("tool_calls", ()))
+        if data.get("image") is not None:
+            data["image"] = ImageReference(**data["image"])
         return cls(**data)
 
 
@@ -43,6 +58,8 @@ def validate_messages(messages: list[Message]) -> None:
     for message in messages:
         if message.role not in {"system", "user", "assistant", "tool"}:
             raise ProtocolError("Unknown message role")
+        if message.image is not None and message.role != "tool":
+            raise ProtocolError("Only a tool receipt can reference a captured image")
         if message.role == "tool":
             if message.tool_calls or message.tool_call_id not in pending:
                 raise ProtocolError("Tool result has no matching pending call")
@@ -121,10 +138,42 @@ class ToolSpec:
 
 
 @dataclass(frozen=True)
+class ReadSpan:
+    """Actual character interval [start, end) returned from one version of a source."""
+
+    source: str
+    version: str
+    start: int
+    end: int
+
+
+@dataclass(frozen=True)
+class FileWrite:
+    """Text tool result for a resolved workspace path and the resulting bytes."""
+
+    path: str
+    sha256: str
+    changed: bool
+
+
+@dataclass(frozen=True)
 class ToolResult:
     content: str
     is_error: bool = False
     error_kind: str = "unknown"
+    image: ImageReference | None = None
+    read_span: ReadSpan | None = None
+    write: FileWrite | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        if self.image is None:
+            data.pop("image")
+        if self.read_span is None:
+            data.pop("read_span")
+        if self.write is None:
+            data.pop("write")
+        return data
 
 
 @dataclass(frozen=True)
@@ -192,7 +241,10 @@ class RecoveryState:
     def context_view(self) -> dict[str, Any]:
         value = asdict(self)
         # Full counters stay in the journal; only repeated observations need model attention.
-        value["observations"] = {k: v for k, v in self.observations.items() if v["count"] >= 2}
+        value["observations"] = {
+            k: {field: item for field, item in v.items() if field != "ranges"}
+            for k, v in self.observations.items() if v["count"] >= 2
+        }
         return value
 
 

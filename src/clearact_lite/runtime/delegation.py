@@ -268,7 +268,8 @@ class DelegationManager:
                 emit("reliability.updated", asdict(prior_state))
         prompt = (
             "You are a delegated child worker with an independent history. The parent's original requirements "
-            "are reference constraints; execute ONLY the assigned task below, not the entire project. "
+            "are chronological. The last entry is the current request and supersedes conflicting earlier steps. "
+            "Execute ONLY the assigned task below, not the entire project. "
             "Read current workspace files as needed; file_write/file_edit can write only assigned paths. "
             "Use project_files to see what OTHER tasks implement; do not duplicate their assets or logic inline. "
             "Finish only the assigned deliverable/increment, then hand back its interfaces and unresolved work. "
@@ -309,7 +310,10 @@ class DelegationManager:
         )
         result = await child.run(
             prompt,
-            ExecutionContext(context.workspace, branch, context.store, context.snapshots, emit),
+            ExecutionContext(
+                context.workspace, branch, context.store, context.snapshots, emit,
+                input_files=context.input_files, tool_result_chars=context.tool_result_chars,
+            ),
             allow_recovery_resume=False,
         )
         files = [file_receipt(context.workspace, item.path, before_files[item.path]) for item in task.files]

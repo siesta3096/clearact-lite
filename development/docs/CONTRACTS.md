@@ -1,5 +1,38 @@
 # 统一接口 v1
 
+## 2026-12-24 文本写入与重复页
+
+- 文件工具可通过 `ToolResult.write` 返回 `FileWrite(path, sha256, changed)`。缺省时序列化省略。路径为工作区相对路径，哈希对应结果字节。`executed=true` 表明工具实际运行，`changed=false` 表明检查后无需写盘。该回执不能充当修复成功的新证据。工具参数和事件版本保持不变。
+- `SnapshotStore.write_text` 和启用文本预览的 `write_bytes` 在已有文件字节相同时返回 `None`，不创建变更、预览或快照。新建空文件仍是变更。普通写入返回原有说明，二进制输出保持原有行为。
+- `context.projected.page_references` 按 `message` 和 `original` 记录重复页与已展示原页的消息事件号。文件工具投影保留字符游标，文档工具投影保留 JSON 元数据，用 `same_page_as_message_event` 引用上文。工具原始回执、完整消息、诊断附注和历史取回均保留。
+- `read_batch_chars` 记录当前请求末尾新展示的长页字符数。可选 `read_focus=true` 表示下次决策附有一条临时提醒。通过 `transient_tail_hash` 计入容量并兼容后续前缀实报估算，不写入用户历史。旧日志没有这些字段也可读取。
+
+## 2026-12-24 返工与原页回查
+
+- `run.configuration.workspace` 记录当前工作区绝对路径。打开历史副本时，投影使用当前根目录，保留原始消息。旧事件可缺省该字段。
+- `context.projected.user_event_id` 指向本次直接用户消息，缺省历史无此字段。`input_boundary_event_id` 指向最近一次带明确文件的用户消息，未指定文件时可为 null。后续轮次能复用已读正文，实际读权限仍由当轮 `ExecutionContext.input_files` 决定。
+- `context.compacted.retained_input_page_ids` 为保留的输入正文消息事件号。与已有 `retained_message_ids` 一起记录，后者仍负责整组工具事务的还原。未保留的输入正文可用 `history_read` 按消息号读取。索引只展示最近十二条省略页的坐标，原始历史仍可分页查询。
+- `reliability.resumed.source` 可为 `user_inputs` 或 `user_turn`。显式新轮次保留未解决的失败签名，重新计时从再次触发诊断开始。同一轮的容量续跑与子任务不触发此重置。HTTP 请求结构、工具参数、用量口径与存储版本不变。
+
+## 2026-12-22 指定文件与读取进度
+
+- `Application.run` 只从用户本轮原始输入提取本机绝对路径，附加本轮附件的工作路径。旧消息、工具结果和模型写入的任务描述均不能扩大范围。`run.configuration.input_files` 记录本轮输入路径。子执行器继承同一份路径清单，仍受分配工具集合限制。下一轮重新构造该清单。
+- `ExecutionContext.input_files` 默认空元组，`tool_result_chars` 默认 6000。只有 `file_read` 和 `document_read` 可使用外部只读例外。其他工作区工具沿用原路径检查。工作台、CLI 和 HTTP 的任务提交格式不变。
+- `ToolResult.read_span` 为可选 `ReadSpan(source, version, start, end)`。无分页时序列化省略。事件里的版本为所读文本的 SHA-256，区间为零基左闭右开字符坐标。文档来源区分文件、PDF 页和工作表，历史来源区分分支和事件。模型只收到页内容和游标。
+- `document_read` 的 JSON 保留 path、characters、offset、text，新增 next_offset 和 eof。与文本和历史相同，limit 为期望的最大字符数，返回值还须容纳头部与转义字符。下一段从 next_offset 开始，末尾为 null。已分页正文在请求投影时保持完整，运行时可另附工具回执和诊断。
+- `RecoveryState.observations` 按来源和版本合并已返回区间，单个来源最多保留 64 个不连续段。压缩索引不复制区间数组。只要有未读字符就允许继续推进。已覆盖区域的重复操作沿用不变观察预算。失败读取更改有效 offset 或 limit 仍按同一文件与页签比较。
+- 指定输入未读成功时，拦下列目录和读取未指定文件的请求，记录 `reliability.blocked`，reason 为 `unresolved_input`。同轮其他指定文件仍可读取。更正原输入读法成功后清除对应错误。若仍持续偏离，保留 `stopped` 和断点，`reliability.paused.input_name` 供工作台显示原因。提示来自运行时，未写成模型回复。
+
+## 2026-12-22 桌面任务与图像回执
+
+- `Application.run(..., desktop: bool | None = None)` 和 `POST /api/runs` 新增可选字段 `desktop`。HTTP 只接受布尔值或 null。未提供或为 null 时沿用 `CLEARACT_DESKTOP=1` 的启动默认值。工作台每次显式传布尔值，默认 false。缺少 Windows 桌面依赖时显式开启返回参数错误，不创建空话题。
+- `GET /api/state` 增加 `desktop_available`、`desktop_default`、`desktop_active`。最后一项表示本轮已启用该工具。每轮新建实例，沿用工具表和子任务显式工具选择。成功、失败或停止后释放。实际值记在 `run.configuration.desktop`。
+- `desktop_action.view` 需要前台 `window_id`。截取主屏上的可见客户区，最长边缩至 1280 像素以内。回执含 `window_id`、`frame_id`、`image_size`、`coordinates`。图片使用私有 PNG 和 `ImageReference(sha256, width, height)`。旧 `screenshot` 继续只回传主屏文件路径。
+- `move/click/double_click/right_click/scroll/drag` 使用最近画面的 `frame_id` 和左上角为原点、横纵轴各为 0 到 1000 的整数 `x,y`。坐标映射到原始窗口区域。滚轮 `amount` 是正负 1 至 20 格，正值向上。拖拽需要 `end_x,end_y`。同一帧仅供本分支一次指针动作，新的取图、聚焦、键盘或指针操作会替换或消耗它。窗口不匹配、区域变化或目标被其他窗口覆盖会报错。首次 view 前的旧 `move/click` 仍可使用主屏像素。
+- `ToolResult.image` 与 `Message.image` 为可选引用，缺省时序列化省略，保留 v1 历史兼容性。只有 tool 角色可附图。SQLite、SSE 和记录下载保存引用，模型请求只选末尾工具批次的最新一张。OpenAI 兼容适配器在整批工具回执后临时附加一条含图片来源说明和 `image_url` 的 user 消息，历史中不新增用户任务。服务拒绝图片请求或本地文件校验失败会显式报错。
+- `context.projected.estimated_image_tokens` 为视觉输入预留估算值，按长宽各向上取整到 16 像素格后相乘并加 256。它不计入实报 usage。比较同一窗口的重复视觉观察时使用图片哈希，诊断解除也按相同口径处理。
+- `Application.desktop_image(branch_id, event_id)` 和 `GET /api/branches/{branch_id}/captures/{event_id}` 只接受可见的 `tool.returned` 事件号。接口校验摘要并返回禁止缓存的 `image/png`，不接受任意文件名。历史视图按需加载。
+
 ## 2026-12-03 浏览器重复证据
 
 RecoveryState 的观察 result_hash 用于技术止损。浏览器读取和求值回执计算时忽略诊断的文档编号与错误事件坐标，断点解除诊断使用同一口径。原始回执、工具接口和公开事件结构保持 v1；旧观察摘要可读取，下一次浏览器观察按现行口径比较。
@@ -122,7 +155,8 @@ RecoveryState 的观察 result_hash 用于技术止损。浏览器读取和求�
 `agent_task` 的 `working_state` 可包含 `browser_observations`。每项带子代理历史中的工具返回 `event_id`、页面标识和实际观察。短表达式可内联，长表达式通过 `call_event_id` 查阅。摘要只取子代理最后一次文件变更后的不同求值回执，具体测试范围与原始结果以子分支记录为准。自动暂停继续提供最新断点；证据引用来自最近一次带证据字段的断点，显式空列表可以清空引用。
 | `PlannedFile / PlannedTask / TaskPlan` | 文件职责、任务依赖、共享接口、可选tools和deliverable；模型保存的统一计划 |
 | `RequestFootprint` | model_key、tools_hash、message_hashes；用于匹配实报输入锚点，不是tokenizer |
-| `TextRange` | total_characters、offset、next_offset、eof、text；文件/历史统一字符分页结果 |
+| `TextRange` | total_characters、offset、next_offset、eof、text，文件、文档和历史的分页结果 |
+| `ReadSpan` | source、version、start、end，模型实际可见的正文区间 |
 
 `finished` 表示模型以正常结束标记结束；其他状态为 `stopped`、`failed`、`context_limit`、`output_limit`。文件登记和任务验收不使用这一状态混合表示。
 
@@ -136,7 +170,7 @@ RecoveryState 的观察 result_hash 用于技术止损。浏览器读取和求�
 | `Tool.execute(arguments, context)` | 异步返回 `ToolResult`，工具自带 `ToolSpec`；注册时检查 Schema，调用时校验参数 |
 | `EventStore` | append/events/fork/close；保持历史顺序和分叉截点 |
 | `SnapshotStore` | write_text/write_bytes/restore；写入前保存原始字节和预览证据；二进制预览仅显示大小变化 |
-| `ToolContext` | workspace、branch_id、store、snapshots、emit；工具不直接调用 Runner |
+| `ToolContext` | workspace、branch_id、store、snapshots、emit、input_files、tool_result_chars |
 | `AsyncResource` | is_open/aclose；同一事件循环显式释放资源 |
 | `BrowserPort` | state/control/screenshot；页面和工具共享一个实例，不暴露 Playwright 类型给上层 |
 | `MCPPort` | overview/connect/list_tools/call/disconnect/configure；SDK 类型留在 integrations 中 |
