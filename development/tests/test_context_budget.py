@@ -11,8 +11,9 @@ from test_long_work import execution
 from clearact_lite.bootstrap import build_application
 from clearact_lite.context.budget import fingerprint
 from clearact_lite.context.builder import ContextBuilder
-from clearact_lite.context.compaction import prepare_context
+from clearact_lite.context.compaction import memory_index, prepare_context
 from clearact_lite.core.contracts import Event, Message, TaskPlan, ToolCall, ToolSpec, Usage, validate_messages
+from clearact_lite.core.errors import ContextLimit
 from clearact_lite.settings import Settings
 
 
@@ -329,3 +330,79 @@ def test_file_and_history_share_character_cursor_and_explicit_eof(tmp_path):
         asyncio.run(scenario())
     finally:
         app.close()
+
+
+@pytest.mark.parametrize("last_size,reported,expected", [
+    (27000, 15200, "unchanged"),  # New byte estimate exceeds allowance.
+    (19600, 15200, "unchanged"),  # Fits but would cost more than the measured projection.
+    (20880, 18000, "blocked"),    # Smaller than before, still too large for this model.
+    (3600, 15200, "compacted"),   # Genuine improvement reaches the target.
+])
+def test_compaction_only_commits_usable_improvements_after_measured_writes(tmp_path, last_size, reported, expected):
+    events = []
+
+    def emit(kind, payload):
+        event = Event(len(events) + 1, "branch", kind, payload, "")
+        events.append(event)
+        return event
+
+    settings = Settings(tmp_path)
+    builder = ContextBuilder(32768, 8192, 6000)
+    emit("message", Message("user", "Create three files").to_dict())
+    for key, prompt_tokens in (("x", 1000), ("y", 8100), ("z", reported)):
+        content = "a" * (last_size if key == "z" else 27000)
+        call = ToolCall(key, "file_write", {"path": key, "text": content})
+        messages, info = prepare_context(builder, list(events), [], emit, settings)
+        record_measurement(emit, messages, info, Message("assistant", tool_calls=(call,)), Usage(prompt_tokens, 7000))
+        emit("file.written", {"path": key, "after_hash": key, "bytes": len(content), "text_tail": content[-1200:]})
+        emit("message", Message("tool", "written", tool_call_id=key).to_dict())
+
+    before = list(events)
+    original, basis = builder.build(before, [], enforce_limit=False)
+    assert basis["estimated_occupancy"] >= settings.compact_threshold
+    assert basis["estimator"] == "reported_input_plus_bounded_delta"
+    if expected == "blocked":
+        with pytest.raises(ContextLimit):
+            prepare_context(builder, before, [], emit, settings)
+        assert events == before
+        return
+    messages, info = prepare_context(builder, before, [], emit, settings)
+    validate_messages(messages)
+    assert builder.build(events, [])[0] == messages
+    if expected == "unchanged":
+        assert events == before and messages == original and info == basis
+    else:
+        assert events[-1].kind == "context.compacted" and events[-1].payload["target_reached"]
+        assert [call.id for message in messages for call in message.tool_calls] == ["z"]
+        assert info["estimated_input_tokens"] < basis["estimated_input_tokens"]
+
+
+def test_archive_counts_success_once_preserves_batch_failure_and_child_coordinates():
+    events = []
+
+    def emit(kind, payload):
+        events.append(Event(len(events) + 1, "parent", kind, payload, ""))
+        return events[-1].id
+
+    emit("message", Message("user", "Read both files").to_dict())
+    calls = (ToolCall("a", "file_read", {"path": "a"}), ToolCall("b", "file_read", {"path": "b"}))
+    emit("message", Message("assistant", "Check both", calls).to_dict())
+    for call, result in zip(calls, ("original receipt", "missing file"), strict=True):
+        emit("tool.returned", {"call_id": call.id, "content": result, "is_error": call.id == "b"})
+        emit("message", Message("tool", result, tool_call_id=call.id).to_dict())
+    child = emit("agent.finished", {
+        "task_id": "review", "branch_id": "child", "handoff": {"event_id": 6, "report_event_id": 5},
+        "result": {"status": "stopped", "answer": "unresolved"},
+        "working_state": {"checkpoints": ["large child history"]},
+    })
+    assert "large child history" in memory_index(events, child)
+    emit("message", Message("user", "Now continue").to_dict())
+    archived = memory_index(events, child)
+    assert archived.count("original receipt") == 1
+    assert "Check both" in archived and "missing file" in archived
+    assert "large child history" not in archived and "unresolved" in archived
+    summary = json.loads(archived.split("\n", 1)[1])["child_results"][0]
+    assert summary["event_id"] == child and summary["branch_id"] == "child"
+    assert summary["report_event_id"] == 5 and summary["handoff_event_id"] == 6
+    assert "original receipt" not in memory_index(events, 0)
+    assert events[child - 1].payload["working_state"]["checkpoints"] == ["large child history"]

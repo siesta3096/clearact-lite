@@ -3,18 +3,18 @@
 const $ = (selector) => document.querySelector(selector);
 const token = $('meta[name="clearact-token"]').content;
 const ui = { state: null, stateRequested: 0, stateApplied: 0, branch: null, history: null, stream: null,
-  refresh: null, busy: false, attachments: [], uploading: false };
+  refresh: null, busy: false, attachments: [], uploading: false, drafts: new Map(), live: null };
 const statuses = { ready: "待开始", finished: "本轮已结束", stopped: "已停止", failed: "运行失败", interrupted: "记录中断", context_limit: "上下文已达上限", output_limit: "输出已达上限" };
 const toolNames = { file_read: "读取文件", file_write: "写入文件", file_list: "浏览文件夹", document_read: "读取文档", history_read: "读取历史", artifact_register: "登记交付", browser_open: "打开浏览器", browser_read: "读取网页", browser_action: "操作浏览器", mcp_list_tools: "发现 MCP 工具", mcp_call_tool: "调用 MCP 工具" };
 Object.assign(toolNames, { file_edit: "分段编辑文件", task_plan: "保存文件计划", agent_task: "运行子代理", task_checkpoint: "保存工作断点" });
 const recordLabels = {
   "run.started": "开始运行", "run.ended": "本轮结果", "model.started": "请求模型", "model.returned": "模型响应与用量",
-  "context.projected": "上下文整理", "file.written": "文件已写入", "file.restored": "文件已恢复",
+  "context.projected": "本次请求用量估算", "file.written": "文件已写入", "file.restored": "文件已恢复",
   "tool.started": "工具开始", "tool.returned": "工具返回", "tool.exception": "工具异常",
   "attachment.linked": "本轮附件", "browser.manual": "用户操作浏览器", "browser.action": "模型操作浏览器",
   "context.compacted": "上下文已压缩", "capacity.continuation": "容量断点续跑", "task.plan": "文件与任务计划",
   "task.checkpoint": "工作断点", "task.handoff": "接口与未完成事项交接", "browser.diagnostic": "浏览器原始错误",
-  "agent.started": "子代理开始", "agent.finished": "子代理结果", "reliability.updated": "问题与补救预算",
+  "agent.started": "子代理开始", "agent.finished": "子代理结果", "reliability.updated": "执行状态",
   "reliability.diagnosing": "诊断问题", "reliability.blocked": "无变化失败已拦截", "reliability.paused": "保存断点并暂停",
   "reliability.resolved": "修复证据", "reliability.resumed": "用户要求续跑",
 };
@@ -43,25 +43,43 @@ function notice(message = "") {
 function running() { return Boolean(ui.state?.active_branch); }
 function selectedRunning() { return running() && ui.state.active_branch === ui.branch; }
 function inspectorOpen() { return !$("#inspector").classList.contains("hidden"); }
+function syncLiveOutput(close = false) {
+  // Keep just the active call in memory. Its text node can be detached while viewing another topic.
+  const preview = $("#live-output");
+  if (ui.live && ui.live.branch === ui.branch) preview.replaceChildren(ui.live.text);
+  else preview.replaceChildren();
+  if (close || !selectedRunning()) $("#toggle-live").setAttribute("aria-expanded", "false");
+  $("#live-message").classList.toggle("hidden", $("#toggle-live").getAttribute("aria-expanded") !== "true");
+}
 function clearLiveOutput() {
-  $("#live-output").textContent = "";
-  $("#live-message").classList.add("hidden");
+  ui.live = null;
+  syncLiveOutput();
 }
 function showStage(event) {
-  const labels = { "run.started": "正在准备任务", "model.started": "模型正在处理", "tool.started": "正在执行：" + (toolNames[event.payload.name] || event.payload.name), "file.written": "文件已写入，快照已保存", "run.ended": statuses[event.payload.status] || "本轮结束" };
-  Object.assign(labels, { "context.compacted": "上下文已压缩，完整历史保留", "capacity.continuation": "已保存容量断点，继续请求模型", "agent.started": `子代理正在执行：${event.payload.task_id || ""}`, "agent.finished": "子代理已返回，主代理继续整合" });
-  Object.assign(labels, { "reliability.diagnosing": "失败重复，正在诊断", "reliability.blocked": "已阻止原样失败的操作", "reliability.paused": "补救预算已用完，断点已保存", "reliability.resolved": "已记录修复证据", "reliability.resumed": "按用户要求继续诊断" });
-  if (event.kind === "tool.started" && event.payload.executed === false) labels[event.kind] = "操作未执行：需要改变方法";
-  if (event.kind === "reliability.diagnosing" && event.payload.reason === "unchanged_successful_observation") labels[event.kind] = "检查结果反复不变，需要改变方法";
-  if (event.kind === "reliability.diagnosing" && event.payload.reason === "already_read_range") labels[event.kind] = "正在重复读取已有内容";
-  if (event.kind === "reliability.blocked" && event.payload.reason === "unresolved_input") labels[event.kind] = "指定文件尚未读到，已拦下其他查找";
-  if (event.kind === "run.ended" && event.payload.error?.startsWith("Recovery paused:")) labels[event.kind] = "无法继续推进，断点已保存";
-  if (event.kind === "agent.progress") labels[event.kind] = `子代理 ${event.payload.task_id}：${toolNames[event.payload.name] || event.payload.kind}`;
-  if (labels[event.kind] && event.id > ui.history.stageId) {
-    $("#stage-label").textContent = labels[event.kind];
-    ui.history.stageId = event.id;
-  }
+  if (event.id <= ui.history.stageId) return;
+  const data = event.payload;
+  const labels = {
+    "run.started": "准备中", "model.started": "正在处理", "tool.started": toolNames[data.name] || data.name,
+    "agent.started": "子任务进行中", "agent.progress": "子任务进行中", "agent.finished": "正在整合结果",
+    "context.compacted": "已整理上下文", "capacity.continuation": "正在从断点继续",
+    "reliability.diagnosing": "正在排查问题", "reliability.blocked": "已拦截重复操作",
+    "reliability.paused": "已保存断点", "run.ended": statuses[data.status],
+  };
+  let label = labels[event.kind];
+  if (!label) return;
+  if (event.kind === "tool.started" && data.executed === false) label = "操作未执行";
+  if (event.kind === "agent.progress" && data.task_id) label += " · " + data.task_id;
+  ui.history.stageId = event.id;
+  clearTimeout(ui.history.stageTimer);
+  // Skip fleeting transitions during fast batches. The stop button remains available throughout.
+  ui.history.stageTimer = setTimeout(() => {
+    if (selectedRunning() && $("#stage-label").textContent !== label) $("#stage-label").textContent = label;
+  }, 220);
 }
+function atBottom(area) {
+  return area.scrollHeight - area.scrollTop - area.clientHeight < 32;
+}
+
 function timeLabel(value) {
   return value ? new Date(value).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "新话题";
 }
@@ -80,19 +98,23 @@ function setButtons() {
   const active = running();
   $("#desktop-control").disabled = active || ui.busy || !ui.state?.desktop_available;
   $("#send").disabled = active || ui.busy || ui.uploading || !ui.state;
-  $("#goal").disabled = active;
+  $("#goal").readOnly = ui.busy;
+  $("#goal").placeholder = active ? "可以先写下一条消息，待本轮结束后发送…" : "告诉 ClearAct，你希望完成什么…";
+  $(".keyboard-hint").textContent = active ? "可先起草" : "Enter 发送";
   for (const id of ["settings-trigger", "workspace-trigger", "choose-workspace", "fork-topic"]) {
     $("#" + id).disabled = active || ui.uploading || !ui.state || (id === "fork-topic" && !ui.branch);
   }
   $("#export-history").disabled = !ui.branch;
   $("#stage").classList.toggle("hidden", !active);
   if (active && !selectedRunning()) $("#stage-label").textContent = "另一个话题正在运行";
+  $("#toggle-live").textContent = active && !selectedRunning() ? "查看任务" : "实时输出";
+  if (!active) clearLiveOutput();
   for (const button of document.querySelectorAll(".branch-button,.restore-button")) button.disabled = active;
-  $("#attach-files").disabled = active || ui.uploading || !ui.state;
+  $("#attach-files").disabled = active || ui.busy || ui.uploading || !ui.state;
   $("#new-topic").disabled = !ui.state;
   $("#browser-toggle").disabled = !ui.state;
   $("#mcp-trigger").disabled = !ui.state;
-  for (const button of document.querySelectorAll(".config-action,.attachment-remove")) button.disabled = active || ui.uploading;
+  for (const button of document.querySelectorAll(".config-action,.attachment-remove")) button.disabled = active || ui.busy || ui.uploading;
 }
 
 function renderTopics() {
@@ -130,6 +152,9 @@ async function refreshState() {
     : '需要 Windows。请在项目目录运行 python -m pip install -e ".[desktop]"，然后重启工作台';
   desktopStatus();
   if (workspaceChanged) {
+    ui.drafts.clear();
+    $("#goal").value = "";
+    $("#goal").style.height = "auto";
     ui.attachments = [];
     if (typeof renderAttachments === "function") renderAttachments();
   }
@@ -156,87 +181,12 @@ function renderText(container, text) {
 
 async function forkAt(eventId = null) {
   if (!ui.branch) return;
+  const history = ui.history;
   const data = await api(`/api/branches/${ui.branch}/fork`, { at_event: eventId });
   await refreshState();
+  if (history !== ui.history) return;
   await selectBranch(data.branch_id);
-  notice("已创建对话分支，原话题保留。工作区文件保持当前内容。");
-}
-
-function renderMessages(events, latest) {
-  const target = $("#messages");
-  target.replaceChildren();
-  const skipped = new Set(events.filter((event) => event.kind === "tool.returned" && event.payload.executed === false)
-    .map((event) => event.payload.call_id));
-  let attached = null;
-  for (const event of events) {
-    if (event.kind === "attachment.linked") { attached = event.payload; continue; }
-    if (event.kind === "reliability.paused" && event.payload.input_name) {
-      const pause = el("article", "message assistant input-paused");
-      pause.setAttribute("role", "status");
-      const body = el("div", "message-body");
-      body.append(el("div", "message-label", "文件读取已暂停"), el("div", "message-text", event.payload.reason));
-      pause.append(el("div", "avatar", "！"), body);
-      target.append(pause);
-      continue;
-    }
-    const message = event.payload;
-    if (event.kind !== "message" || !["user", "assistant"].includes(message.role)) continue;
-    const article = el("article", "message " + message.role);
-    article.append(el("div", "avatar", message.role === "user" ? "你" : "✦"));
-    const body = el("div", "message-body");
-    body.append(el("div", "message-label", message.role === "user" ? "你" : "ClearAct"));
-    const displayed = message.role === "user" && attached ? attached.prompt : message.content;
-    if (displayed) {
-      const text = el("div", "message-text");
-      renderText(text, displayed);
-      body.append(text);
-    }
-    if (message.role === "user" && attached) {
-      const files = el("div", "message-attachments");
-      for (const file of attached.files) files.append(el("span", "attachment-pill", `▤ ${file.name}`));
-      body.append(files);
-      attached = null;
-    }
-    if (message.tool_calls?.length) {
-      const details = el("details", "message-tools");
-      const names = message.tool_calls.map((call) =>
-        (toolNames[call.name] || call.name) + (skipped.has(call.id) ? "（未执行）" : ""));
-      details.append(el("summary", "", "工具请求 · " + names.join("、")));
-      details.append(el("pre", "", JSON.stringify(message.tool_calls, null, 2)));
-      body.append(details);
-    } else {
-      const actions = el("div", "message-actions");
-      const branch = el("button", "text-button branch-button", "从这里创建分支");
-      branch.type = "button";
-      branch.addEventListener("click", () => forkAt(event.id).catch(showError));
-      actions.append(branch);
-      body.append(actions);
-    }
-    article.append(body);
-    target.append(article);
-  }
-  if (latest && latest.status !== "finished") {
-    const start = events.findLast((e) => e.kind === "run.started")?.id || 0;
-    const partial = events.findLast((e) => e.kind === "model.partial" && e.id > start);
-    if (partial) {
-      const article = el("article", "message assistant");
-      article.append(el("div", "avatar", "✦"));
-      const body = el("div", "message-body");
-      body.append(el("div", "message-label", "未完成的输出"), el("div", "message-text", partial.payload.content));
-      article.append(body);
-      target.append(article);
-    }
-  }
-}
-
-function renderSummary(run) {
-  const summary = $("#run-summary");
-  summary.replaceChildren();
-  summary.classList.toggle("hidden", !run);
-  if (!run) return;
-  const items = [statuses[run.status] || run.status, `${run.model_calls} 次模型调用`, `${run.elapsed_seconds} 秒`, `输入 ${run.usage.input_tokens ?? "未知"} / 输出 ${run.usage.output_tokens ?? "未知"} token`];
-  items.forEach((item) => summary.append(el("span", "", item)));
-  if (run.error) summary.append(el("span", "", run.error));
+  if (ui.branch === data.branch_id) notice("已创建对话分支，原话题保留。工作区文件保持当前内容。");
 }
 
 async function saveDownload(path, filename) {
@@ -254,20 +204,49 @@ async function saveDownload(path, filename) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+function trackDeliveries(artifacts, events) {
+  let changed = false;
+  for (const {kind, id, payload} of events) {
+    if (!["artifact.registered", "file.written", "file.restored"].includes(kind)) continue;
+    const path = payload.path;
+    let item = artifacts.get(path);
+    if (kind === "artifact.registered") {
+      if (!item) {
+        item = {versions: new Map()};
+        artifacts.set(path, item);
+      }
+      item.current = payload.sha256;
+      item.latest = {id, payload};
+      item.versions.set(item.current, item.latest);
+    } else if (item) {
+      item.current = kind === "file.written" ? payload.after_hash : payload.restored_hash;
+    } else continue;
+    changed = true;
+  }
+  if (changed) renderDeliveries(artifacts);
+}
+
 function renderDeliveries(artifacts) {
   const list = $("#deliveries");
   list.replaceChildren();
   if (!artifacts.size) return;
-  list.append(el("p", "delivery-caption", "交付文件 · 登记表示文件存在，内容仍以实际核验为准"));
-  for (const event of artifacts.values()) {
-    const data = event.payload;
+  list.append(el("p", "delivery-caption", "交付文件 · 按话题记录显示，下载时核对工作区文件"));
+  for (const item of artifacts.values()) {
+    const event = item.versions.get(item.current);
+    const data = (event || item.latest).payload;
     const card = el("div", "delivery");
     card.append(el("div", "delivery-icon", "▤"));
     const copy = el("div");
     copy.append(el("b", "", data.path), el("small", "", `${data.bytes} 字节 · SHA256 ${data.sha256.slice(0, 10)}…`));
-    const download = el("button", "text-button", "下载 ↓");
+    const download = el("button", "text-button", event ? "下载 ↓" : "不可下载");
     download.type = "button";
-    download.addEventListener("click", () => saveDownload(`/api/branches/${ui.branch}/files/${event.id}`, data.path.split(/[\\/]/).pop()).catch(showError));
+    if (event) {
+      download.addEventListener("click", () => saveDownload(`/api/branches/${ui.branch}/files/${event.id}`, data.path.split(/[\\/]/).pop()).catch(showError));
+    } else {
+      download.disabled = true;
+      const reason = item.current === null ? "已撤销文件创建" : "文件已变化，当前版本未登记";
+      copy.querySelector("small").prepend(reason + " · 登记时 ");
+    }
     card.append(copy, download);
     list.append(card);
   }
@@ -304,7 +283,11 @@ function renderRecords() {
     }
     // Raw responses remain downloadable; keep the inspector readable.
     if (data.raw_response) data.raw_response = "完整原始响应保存在下载记录中";
-    detail.append(el("pre", "", event.kind === "file.written" ? event.payload.diff || "内容未发生变化" : JSON.stringify(data, null, 2)));
+    detail.addEventListener("toggle", () => {
+      if (!detail.open || detail.querySelector("pre")) return;
+      const text = event.kind === "file.written" ? data.diff || "内容未发生变化" : JSON.stringify(data, null, 2);
+      detail.insertBefore(el("pre", "", text), detail.querySelector("button"));
+    });
     if (event.kind === "file.written") {
       const restore = el("button", "text-button restore-button", "恢复到这次修改之前");
       restore.type = "button";
@@ -312,7 +295,7 @@ function renderRecords() {
       restore.addEventListener("click", async () => {
         const history = ui.history;
         try {
-          await api(`/api/branches/${event.branch_id}/restore`, { event_id: event.id });
+          await api(`/api/branches/${event.restoreBranch || event.branch_id}/restore`, { event_id: event.id });
           if (history !== ui.history) return;
           await loadReport();
           if (history === ui.history) notice("已恢复文件，修改前后的历史记录均已保留。");
@@ -337,30 +320,22 @@ function renderRecords() {
 
 function applyReportUpdates(history, updates) {
   const area = $(".content-area");
-  const follow = area.scrollHeight - area.scrollTop - area.clientHeight < 140;
+  const follow = atBottom(area);
   $("#welcome").classList.add("hidden");
   $("#conversation").classList.remove("hidden");
-  const messages = updates.events.filter((event) =>
-    ["attachment.linked", "run.started", "model.partial"].includes(event.kind) ||
-    event.kind === "reliability.paused" && event.payload.input_name ||
-    event.kind === "tool.returned" && event.payload.executed === false ||
-    event.kind === "message" && ["user", "assistant"].includes(event.payload.role)
-  );
-  const run = updates.events.findLast((event) => event.kind === "run.ended");
-  const artifacts = updates.events.filter((event) => event.kind === "artifact.registered");
-  for (const message of messages) history.messages.push(message);
-  for (const artifact of artifacts) history.artifacts.set(artifact.payload.path, artifact);
-  if (run) history.run = run.payload;
-  if (messages.length || run) renderMessages(history.messages, history.run);
-  if (run) renderSummary(history.run);
-  if (artifacts.length) renderDeliveries(history.artifacts);
-  const records = [...updates.events, ...updates.child_changes]
-    .filter((event) => Object.hasOwn(recordLabels, event.kind))
-    .sort((a, b) => a.id - b.id);
-  for (const record of records) history.records.push(record);
-  if (records.length && inspectorOpen()) renderRecords();
-  if (!selectedRunning()) $("#live-message").classList.add("hidden");
-  else {
+  appendConversation(history, updates.events);
+  const events = [...updates.events, ...updates.child_changes].sort((a, b) => a.id - b.id);
+  trackDeliveries(history.artifacts, events);
+  // Inherited writes belong to the selected timeline. Delegated writes live in a separate child journal.
+  const children = new Set(updates.child_changes);
+  for (const event of events) {
+    if (!Object.hasOwn(recordLabels, event.kind)) continue;
+    if (event.kind === "file.written" && !children.has(event)) {
+      history.records.push({...event, restoreBranch: updates.branch_id});
+    } else history.records.push(event);
+  }
+  if (history.records.length && inspectorOpen()) renderRecords();
+  if (selectedRunning()) {
     const latestStage = updates.events.findLast((e) => ["run.started", "model.started", "tool.started", "file.written", "agent.started", "agent.progress", "agent.finished", "reliability.diagnosing", "reliability.blocked", "reliability.paused"].includes(e.kind));
     if (latestStage) showStage(latestStage);
   }
@@ -395,12 +370,28 @@ async function loadReport() {
 }
 
 function switchTopicView(branch) {
+  if (ui.branch !== branch) {
+    const goal = $("#goal");
+    // Unsent drafts stay in this tab, including uploads that belong to that draft.
+    if (goal.value || ui.attachments.length || ui.uploading) {
+      ui.drafts.set(ui.branch, { text: goal.value, attachments: ui.attachments });
+    } else ui.drafts.delete(ui.branch);
+    const draft = ui.drafts.get(branch);
+    ui.drafts.delete(branch);
+    goal.value = draft?.text || "";
+    goal.style.height = "auto";
+    if (goal.value) goal.dispatchEvent(new Event("input"));
+    ui.attachments = draft?.attachments || [];
+    if (typeof renderAttachments === "function") renderAttachments();
+  }
   if (!running()) {
     $("#desktop-control").checked = false;
     desktopStatus();
   }
+  clearTimeout(ui.history?.stageTimer);
+  $("#stage-label").textContent = "正在处理";
   ui.branch = branch;
-  ui.history = { cursor: 0, messages: [], run: null, artifacts: new Map(), records: [], stageId: 0, request: null, dirty: false };
+  ui.history = { cursor: 0, artifacts: new Map(), records: [], stageId: 0, request: null, dirty: false };
   clearTimeout(ui.refresh);
   ui.refresh = null;
   for (const id of ["messages", "deliveries", "action-records", "change-records"]) $("#" + id).replaceChildren();
@@ -408,7 +399,7 @@ function switchTopicView(branch) {
   $("#conversation").classList.add("hidden");
   $("#welcome").classList.toggle("hidden", Boolean(branch));
   if (inspectorOpen()) renderRecords();
-  clearLiveOutput();
+  syncLiveOutput(true);
   $("#sidebar").classList.remove("open");
   notice();
   renderTopics();
@@ -421,7 +412,6 @@ async function selectBranch(branch) {
   $("#topic-title").textContent = info?.title || "新话题";
   $("#topic-subtitle").textContent = info?.parent_id ? "历史分支 · 工作文件使用当前内容" : "所有消息与工具动作保存在本机";
   await loadReport();
-  $(".content-area").scrollTop = $(".content-area").scrollHeight;
 }
 
 function newTopic() {
@@ -478,18 +468,24 @@ function connectStream() {
       if (typeof refreshBrowser === "function") refreshBrowser().catch(showError);
       if (ui.branch) scheduleReport();
     }
-    else if (frame.kind === "delta" && frame.payload.branch_id === ui.branch) {
-      $("#live-message").classList.remove("hidden");
-      $("#live-output").append(document.createTextNode(frame.payload.text));
-      const area = $(".content-area");
-      if (area.scrollHeight - area.scrollTop - area.clientHeight < 180) area.scrollTop = area.scrollHeight;
+    else if (frame.kind === "delta") {
+      if (frame.payload.branch_id !== ui.branch && frame.payload.branch_id !== ui.state.active_branch) return;
+      if (ui.live?.branch !== frame.payload.branch_id) {
+        ui.live = {branch: frame.payload.branch_id, text: document.createTextNode("")};
+        syncLiveOutput();
+      }
+      const preview = $("#live-output");
+      const follow = ui.live.branch === ui.branch && !$("#live-message").classList.contains("hidden") && atBottom(preview);
+      ui.live.text.appendData(frame.payload.text);
+      if (follow) preview.scrollTop = preview.scrollHeight;
     } else if (frame.kind === "event") {
       const event = frame.payload;
-      if (event.branch_id !== ui.branch) return;
-      showStage(event);
-      if (event.kind === "model.started" || (event.kind === "message" && event.payload.role === "assistant")) {
+      if (ui.live?.branch === event.branch_id && (event.kind === "model.started" || event.kind === "run.ended" ||
+          (event.kind === "message" && event.payload.role === "assistant"))) {
         clearLiveOutput();
       }
+      if (event.branch_id !== ui.branch) return;
+      showStage(event);
       scheduleReport();
     }
   };
@@ -519,26 +515,42 @@ function openWorkspace() {
   $("#workspace-dialog").showModal();
 }
 
-function showError(error) { notice(error.message || String(error)); }
+function showError(error) {
+  const message = error.message || String(error);
+  const hints = {
+    "Current file differs from recorded output; restore refused": "文件已被改动。为保留当前内容，本次没有恢复。请先查看文件修改记录。",
+    "File changed after registration; inspect or register its current version": "文件和交付时的版本不同。请核对当前文件后重新登记交付。",
+    "Snapshot checksum mismatch": "快照校验失败，未恢复文件。",
+    "Failed to fetch": "工作台暂时无法连接。请检查本地网关，重新连接后再核对任务进度。",
+  };
+  notice(hints[message] || message);
+}
 
 $("#run-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const prompt = $("#goal").value.trim();
   if (!prompt || running() || ui.busy || ui.uploading) return;
+  const {branch, history, attachments} = ui;
   ui.busy = true;
   notice();
   setButtons();
   try {
-    const data = await api("/api/runs", { prompt, branch_id: ui.branch,
-      desktop: $("#desktop-control").checked, attachment_ids: ui.attachments.map((f) => f.id) });
-    $("#desktop-control").checked = false;
-    desktopStatus();
-    ui.attachments = [];
-    if (typeof renderAttachments === "function") renderAttachments();
-    $("#goal").value = "";
-    $("#goal").style.height = "auto";
+    const data = await api("/api/runs", { prompt, branch_id: branch,
+      desktop: $("#desktop-control").checked, attachment_ids: attachments.map((f) => f.id) });
+    if (ui.attachments === attachments) {
+      $("#desktop-control").checked = false;
+      desktopStatus();
+      ui.attachments = [];
+      if (typeof renderAttachments === "function") renderAttachments();
+      $("#goal").value = "";
+      $("#goal").style.height = "auto";
+    } else if (ui.drafts.get(branch)?.attachments === attachments) ui.drafts.delete(branch);
     await refreshState();
-    await selectBranch(data.branch_id);
+    if (history !== ui.history) return;
+    if (ui.branch === data.branch_id) {
+      $(".content-area").scrollTop = $(".content-area").scrollHeight;
+      await loadReport();
+    } else await selectBranch(data.branch_id);
   } catch (error) { showError(error); }
   finally { ui.busy = false; setButtons(); }
 });
@@ -548,6 +560,13 @@ $("#goal").addEventListener("keydown", (event) => {
 });
 $("#goal").addEventListener("input", () => { $("#goal").style.height = "auto"; $("#goal").style.height = Math.min($("#goal").scrollHeight, 160) + "px"; });
 $("#new-topic").addEventListener("click", newTopic);
+$("#toggle-live").addEventListener("click", () => {
+  if (running() && !selectedRunning()) return selectBranch(ui.state.active_branch).catch(showError);
+  const open = $("#toggle-live").getAttribute("aria-expanded") !== "true";
+  $("#toggle-live").setAttribute("aria-expanded", String(open));
+  $("#live-message").classList.toggle("hidden", !open);
+  $("#live-output").scrollTop = $("#live-output").scrollHeight;
+});
 $("#stop-run").addEventListener("click", () => api("/api/stop", {}).then(refreshState).then(loadReport).catch(showError));
 $("#settings-trigger").addEventListener("click", openSettings);
 $("#workspace-trigger").addEventListener("click", openWorkspace);

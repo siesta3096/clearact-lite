@@ -148,7 +148,7 @@ class Application:
         return [
             branch
             for branch in self.store.branches()
-            if not any(e.kind == "agent.identity" for e in self.events(branch.id))
+            if not self.store.events(branch.id, kinds=("agent.identity",))
         ]
 
     def desktop_image(self, branch_id: str, event_id: int) -> bytes:
@@ -160,9 +160,12 @@ class Application:
         return read_capture(self.settings.workspace, ImageReference(**receipts[0].payload["image"]))
 
     def artifact(self, branch_id: str, event_id: int) -> tuple[str, bytes]:
-        event = next((e for e in self.events(branch_id) if e.id == event_id), None)
-        if event is None or event.kind != "artifact.registered":
+        records = self.store.events(
+            branch_id, after_event=event_id - 1, through_event=event_id, kinds=("artifact.registered",)
+        )
+        if not records:
             raise ValueError("File is not registered for delivery in this branch")
+        event = records[0]
         path = workspace_path(self.settings.workspace, event.payload["path"])
         content = path.read_bytes()
         if digest(content) != event.payload["sha256"]:
@@ -171,10 +174,12 @@ class Application:
 
     def restore(self, branch_id: str, change_event: int) -> None:
         with workspace_lease(self.settings.workspace / ".clearact"):
-            event = next((e for e in self.events(branch_id) if e.id == change_event), None)
-            if event is None or event.kind != "file.written":
+            records = self.store.events(
+                branch_id, after_event=change_event - 1, through_event=change_event, kinds=("file.written",)
+            )
+            if not records:
                 raise ValueError("Restore requires a file.written event in this branch")
-            self.snapshots.restore(event.payload, self._emit(branch_id))
+            self.snapshots.restore(records[0].payload, self._emit(branch_id))
 
     def report(self, branch_id: str) -> dict:
         events = self.events(branch_id)

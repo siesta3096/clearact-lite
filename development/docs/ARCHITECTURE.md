@@ -8,20 +8,22 @@
 | --- | --- |
 | settings / bootstrap | 配置模型、容量和诊断预算，装配工具与可选的 Windows 桌面实例工厂 |
 | core | 公共消息、图片引用、读取区间、事件、用量、计划、ToolFact/RecoveryState、浏览器诊断、结构化交接与增量历史 |
-| application | CLI 和网页统一入口，管理本轮指定输入、桌面工具、分支截图、子记录、恢复和父子用量 |
-| runtime.runner | 主/子统一工具循环；容量续跑、真实执行标记、诊断与断点暂停、停止/超时和真实调用统计 |
+| application | CLI 和工作台共用的任务入口，管理输入、桌面工具、分支、父子用量及按事件读取交付与恢复记录 |
+| runtime.runner | 主代理和子代理共用执行循环，轮内补读新事件，执行前核对完整事务，处理停止、容量续跑和用量 |
 | runtime.reliability | 处理指定输入失败，区分重复读取、画面不变和同一文件版本上的重复空写 |
-| runtime.delegation | 计划、文件和接口依赖、串行独立子历史；交接文件版本、断点、浏览器观察与完整回执坐标 |
+| runtime.delegation | 规划依赖和独立子任务，同计划同任务可取回旧报告，按父话题的新指令恢复暂停的诊断 |
 | context.budget | 匹配模型、工具和消息前缀的实报输入，估算新增内容及图片开销 |
 | context.turns | 依用户消息和本轮输入建立边界，按来源、版本与实际区间识别可复用的已读页 |
-| context.builder / compaction | 区分旧记录与新要求，复用仍可见的相同长页，限制读后提示的容量，归档时保留完整事务和回查坐标 |
+| context.builder / compaction | 按用户轮次引用可见长页，候选归档确实减小请求且能容纳时才保存，保留需求、交接和回查坐标 |
 | providers | 兼容 HTTP/SSE，在工具回执后临时组装模型的图片输入 |
 | tools | 默认十五项工具，按任务临时注册第十六项 desktop_action，沿用 Schema 和 ToolResult |
 | storage.inputs / tools.reading | 识别用户本轮给出的绝对路径，限定只读范围，让实际返回的正文与后续游标一致 |
 | integrations | 懒启动真实Playwright与MCP；共享会话，页面创建即被动捕获原始错误，动作与诊断留原始分支 |
 | tools.desktop / desktop_view | Windows 窗口、截图、画面编号、坐标换算、前台目标核对和真实键鼠输入 |
-| storage | SQLite 消息与分支，按内容存储和校验桌面图片，事件查询、写前快照、版本核对、附件与写锁 |
-| gateway / web / cli | HTTP v1/SSE，桌面开关、状态与按需回看，增量历史、完整记录下载、恢复修改 |
+| storage | SQLite 保存完整事件，按话题边界查询摘要，管理截图、写前快照、版本、附件与写锁 |
+| gateway / cli | 本地 HTTP v1、事件流和命令行入口，共用 Application |
+| web.app / capabilities | 话题、草稿与附件隔离，实时输出、停止、恢复、交付、桌面开关、浏览器及 MCP 操作 |
+| web.conversation | 按用户轮次增量追加对话，折叠工具过程，展示失败、未执行、暂停、答复和用量 |
 | development | 与Agent本体分开；测试、失败、用量、图、完整职责树及授权实施方案 |
 
 ## 总运行流程图
@@ -29,13 +31,17 @@
 ```mermaid
 flowchart TD
     U[用户任务、附件和本轮桌面开关] --> A[Application 记录指定输入并装配本轮工具]
-    A --> C[标明最新要求与输入来源，整理历史记录、最新画面和用量]
-    C --> B[估算到90%时归档完整事务，按容量保留输入页与历史坐标]
-    B --> M[调用模型，按需附一张窗口画面]
+    A --> C[补读新事件，整理需求、历史、画面和用量]
+    C --> B{占用达到 90% 且允许自动归档？}
+    B -->|是| I[只采用能放入窗口并降低估算的归档，否则保持原请求]
+    I --> K{能容纳本次输入和预留输出？}
+    B -->|否| K
+    K -->|是| M[调用模型，按需附一张窗口画面]
+    K -->|否| E[保留历史并说明容量不足]
     M --> D{模型返回什么？}
     D -->|工具调用| G{本次请求能否执行}
     G -->|可以| T[执行文件、子代理、浏览器、MCP 或桌面动作]
-    T --> H[保存结果、文件变化、实际读取区间、图片引用和子代理交接]
+    T --> H[写入完整回执和变更，工作台更新同一行执行过程]
     H --> Q{本轮有无进展？}
     Q -->|正常或首次空写| C
     Q -->|同一文件版本默认两次空写| P
@@ -49,6 +55,8 @@ flowchart TD
     D -->|正常回答| F[回答、文件交付及实际验证范围]
     P --> Z[释放本轮文件授权和桌面控制，保留分支记录]
     F --> Z
+    E --> Z
+    Z --> V[显示本轮结果或暂停原因，按需查看过程、文件和完整记录]
 ```
 
 用户给出的本地绝对路径仅对本轮的文本和文档读取生效。工具按模型可见长度返回连续分页。更改读取参数时，重复判断依据同一版本上实际覆盖的字符区间。详见[文档读取修改图与实测](changes/2026-12-22-document-inputs.md)。
@@ -57,7 +65,7 @@ flowchart TD
 
 子代理是工具层内的一次受委派执行，同样使用Runner，但有独立消息分支；返回有界接口/未完成项/首尾报告和完整历史坐标给主代理。模型先列文件职责和公共接口，再决定逐项委派及整合。当前子代理单层串行，非多进程同时加载多份模型。主循环仍只有一个用户任务入口。
 
-工作台收到流式进度通知后，从当前话题游标向 Application 补读新增事件和子代理文件变更。侧栏打开后才创建记录条目。实现和验证见[本轮改动](changes/2026-12-13-workbench-and-handoff.md)。
+工作台收到事件通知后按话题游标补读变化。每轮默认展示提问、最多一行工具过程和最终答复。打开过程可核对调用、失败和未执行原因，右侧执行记录保留事件及下载入口。实时输出按需打开，临时草稿在当前标签页内按话题分开。见[本轮修改图、体验对照和验证范围](changes/2026-12-27-quiet-workbench.md)。
 
 2026-11-08将history_read/task_checkpoint保留为基础交接能力；计划tools只选择其他执行工具，空数组表示不选其他工具。新task.assignment.effective_tools记录实际集合；权限和写入路径约束不变。计划说明建议明确接口提供者/消费者和共享入口整合负责人，没有新增执行阶段或审查模型。本轮回归87项通过，模型恢复后真实三模块任务、实际接口交接和独立Edge验收通过（133.516秒、39次调用）；首次连接失败保留，大型任务可靠性仍未证明。见[修复说明和解释图](changes/2026-11-08-handoff-baseline.md)。
 
@@ -96,6 +104,7 @@ clearact-lite/
 │   │   │   ├── 2026-12-22-document-inputs.md                                                          文档读取修复图、修改树、历史失败回放和验收记录
 │   │   │   ├── 2026-12-24-rework-context.md                                                         返工轮次、输入证据保留、本地模型对照及未通过项
 │   │   │   ├── 2026-12-24-write-recovery.md                                                          空写处理、长文请求与交接回归
+│   │   │   ├── 2026-12-27-quiet-workbench.md                                                                 工作台修改图、分支与归档修复、离线对照结果和使用限制
 │   │   │   ├── 2026-12-03-browser-evidence.md                                                        浏览器稳定证据比较、止损和原始回执回放
 │   │   │   ├── 2026-10-22-capabilities-tree.txt                                                             本轮完整逐文件职责树快照
 │   │   │   ├── 2026-10-22-capabilities.md                                                                   本轮解释图、实际验证、用量与未通过项
@@ -143,17 +152,19 @@ clearact-lite/
 │   │   ├── verify_delegation_handoff.py                                                                     隔离真实三模块分工/受限工具交接，独立Edge计价和原生DOM验收
 │   │   ├── verify_desktop_vision.py                                                                         隔离 Windows 窗口、真实模型看图操作和独立键鼠事件验收
 │   │   ├── verify_document_inputs.py                                                                        真实模型跨目录 PDF、文件缺失、旧偏移回放和暂停界面验收
-│   │   ├── verify_frontend.py                                                                               Edge 工作台交互、停止/恢复/分支及真实模型验收
+│   │   ├── verify_frontend.py                                                                                工作台交互、分支交付、草稿和附件隔离、切回运行任务、停止及可选真实模型测试
 │   │   ├── verify_launcher.py                                                                               真实 Windows 启动器、错误保留、就绪与清理验证
 │   │   ├── verify_long_frontend.py                                                                          真实 Edge 检查长任务参数、子记录、父子恢复（协议替身）
 │   │   ├── verify_long_game.py                                                                              独立副本中的实际鼠标/键盘路线、存读档、重开、素材和缺项验收
+│   │   ├── verify_long_history.py                                                                            隔离长历史性能对照，核对分支摘要、续跑请求指纹及用量口径
+│   │   ├── verify_quiet_workbench.py                                                                         Edge 桌面与窄屏对照，检查 24 次读取、滚动、草稿、过程和实时输出
 │   │   ├── verify_reliability.py                                                                            旧归档下一步对照及真实本地模型数据/浏览器错误恢复；独立核对结果
 │   │   ├── verify_tactical_combat.py                                                                        冻结副本真实败局、Esc与点击重开、只读位置引导的原生瞄准验收；失败保留
 │   │   └── verify_tactical_fps.py                                                                           冻结游戏副本的真实键鼠操作、只读状态与画面验收
 │   ├── tests/
 │   │   ├── test_browser_receipts.py                                                                         真实Edge错误、资源、标签/导航和重复错误回执稳定性验证
 │   │   ├── test_capabilities.py                                                                             真实三种 MCP/Edge、上传、文档和二进制恢复测试
-│   │   ├── test_context_budget.py                                                                           容量估算、工作集保留、依赖交接与恢复行为测试
+│   │   ├── test_context_budget.py                                                                            容量估算、无效归档、批次失败与交接坐标保留、恢复和依赖测试
 │   │   ├── test_contract_boundary.py                                                                        依赖方向、统一数据序列化与版本测试
 │   │   ├── test_desktop.py                                                                                  桌面键盘参数和 Shift 符号回归
 │   │   ├── test_desktop_vision.py                                                                           画面引用、模型请求、桌面开关、动作目标、取消及重复观察回归
@@ -161,10 +172,11 @@ clearact-lite/
 │   │   ├── test_evaluation_harness.py                                                                       开发侧人工停止观察器回归，真实取消接口与结果落盘，不调用模型
 │   │   ├── test_foundation.py                                                                               运行、分支、快照、恢复、停止与模型协议测试
 │   │   ├── test_gateway.py                                                                                  本机 HTTP、增量游标、设置脱敏、停止、恢复与下载测试
-│   │   ├── test_handoffs.py                                                                                 接口/版本/历史权限、显式或空工具清单及交接全文取回回归
+│   │   ├── test_handoffs.py                                                                                  分工接口、版本、历史读取边界、同轮暂停和收到用户新消息后的恢复
+│   │   ├── test_long_history.py                                                                              分支摘要、越界事件、轮内追读、工具参数隔离及证据可见性
 │   │   ├── test_long_work.py                                                                                压缩保真/协议、断点、追加版本、子隔离/停止和累计用量测试
 │   │   ├── test_reliability.py                                                                              确定性错误止损、换方法恢复、误拦截边界、归档与子代理交接回归
-│   │   ├── test_rework_context.py                                                                           轮次、已读原文、重复页引用与长文提示
+│   │   ├── test_rework_context.py                                                                            返工边界、跨轮长页引用、完整首读、旧页和历史回查
 │   │   └── test_unchanged_writes.py                                                                         空写回执、计数、恢复证据和追加保护
 │   └── README.md                                                                                            开发资料入口：测试、脚本、文档和实际现场的目录约定
 ├── src/
@@ -172,8 +184,8 @@ clearact-lite/
 │       ├── context/
 │       │   ├── __init__.py                                                                                  clearact_lite包边界
 │       │   ├── budget.py                                                                                    请求指纹、实报输入锚点与文字及画面的新增容量估算
-│       │   ├── builder.py                                                                                   消息与最新画面投影、长页引用及读后提示的预算
-│       │   ├── compaction.py                                                                                归档完整事务，保留输入原页、文件版本与历史回查坐标
+│       │   ├── builder.py                                                                                    按用户轮次重建可见长页引用、画面及消息，估算请求容量
+│       │   ├── compaction.py                                                                                 比较归档前后容量，保留有效原页和交接坐标，避免重复回执
 │       │   └── turns.py                                                                                     识别当前用户轮次，标记早先要求，匹配用户指定文件的实读页
 │       ├── core/
 │       │   ├── __init__.py                                                                                  clearact_lite包边界
@@ -196,16 +208,16 @@ clearact-lite/
 │       │   └── openai_compatible.py                                                                         兼容 HTTP/SSE，组装临时图片输入、流式调用与原始响应
 │       ├── runtime/
 │       │   ├── __init__.py                                                                                  clearact_lite包边界
-│       │   ├── delegation.py                                                                                模型计划、独立子分支、接口/版本/原文及有界浏览器证据交接
+│       │   ├── delegation.py                                                                                 文件计划、依赖和版本交接，同任务前次分支的授权读取和跨轮恢复
 │       │   ├── reliability.py                                                                               输入失败纠偏、读取区间合并、空写与检查停滞的有界诊断
-│       │   └── runner.py                                                                                    主子统一循环、分工与整合提示、容量续跑和断点停止
+│       │   └── runner.py                                                                                     轮内增量读历史，执行前校验、分工与整合、容量续跑、停止与用量
 │       ├── storage/
 │       │   ├── __init__.py                                                                                  clearact_lite包边界
 │       │   ├── captures.py                                                                                  按 SHA-256 存储、去重和校验桌面画面
 │       │   ├── inputs.py                                                                                    解析直接用户消息中的本地文件路径，限定本轮外部只读访问
 │       │   ├── lease.py                                                                                     操作系统工作区写锁
 │       │   ├── snapshots.py                                                                                 文本字节比对、写前快照、版本核对、恢复和文本尾部元信息
-│       │   ├── sqlite.py                                                                                    追加事件、完整消息、分支继承与事件区间读取
+│       │   ├── sqlite.py                                                                                     完整事件、分支继承和区间查询，按截止点读取话题摘要
 │       │   └── uploads.py                                                                                   原始附件 blob、独立工作副本、元信息及哈希
 │       ├── tools/
 │       │   ├── __init__.py                                                                                  clearact_lite包边界
@@ -220,8 +232,9 @@ clearact-lite/
 │       │   ├── registry.py                                                                                  常规及临时工具注册、Schema 校验和异步资源释放
 │       │   └── tasks.py                                                                                     计划/委派/断点工具和统一接口Schema，职责边界、文件所有权和交接说明
 │       ├── web/
-│       │   ├── app.js                                                                                       HTTP/SSE、话题游标、截图、工具执行状态、输入暂停提示与记录下载
-│       │   ├── capabilities.js                                                                              上传/拖放/粘贴、MCP 编辑连接和共享浏览器操作
+│       │   ├── app.js                                                                                        本机请求、话题与草稿、进度和实时输出、执行记录、按版本交付与恢复
+│       │   ├── capabilities.js                                                                               按草稿接收上传、拖放和粘贴，管理 MCP 连接与共享浏览器
+│       │   ├── conversation.js                                                                               按轮追加对话、折叠步骤、未执行与暂停提示、结果和用量
 │       │   ├── index.html                                                                                   工作台、桌面控制、MCP/浏览器/附件及长任务参数控件
 │       │   └── style.css                                                                                    响应式浅色/深色界面、附件和侧栏布局
 │       ├── __init__.py                                                                                      clearact_lite包边界

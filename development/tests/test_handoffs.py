@@ -4,12 +4,12 @@ import asyncio
 import json
 
 import pytest
-from test_foundation import reply
+from test_foundation import ScriptedProvider, reply
 from test_long_work import execution
 
 from clearact_lite.bootstrap import build_application
 from clearact_lite.context.compaction import memory_index
-from clearact_lite.core.contracts import InterfaceContract, TaskHandoff, TaskPlan, ToolCall
+from clearact_lite.core.contracts import InterfaceContract, Message, TaskHandoff, TaskPlan, ToolCall
 from clearact_lite.settings import Settings
 from clearact_lite.storage.snapshots import digest
 
@@ -281,6 +281,123 @@ def test_related_handoff_preserves_actual_contracts_unresolved_report_tail_versi
         assert provider.calls == 5  # Three provider requests and one per consumer; no extra reviewer.
         archived = memory_index(app.events(ctx.branch_id), 0)
         assert "Consumer integration still pending" in archived
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        app.close()
+
+
+async def delegate(app, ctx, task_id="producer"):
+    result = await app.runner.registry.execute("agent_task", {"task_id": task_id}, ctx)
+    return json.loads(result.content)
+
+
+def test_parent_new_message_reopens_child_budget_but_not_unchanged_failures(tmp_path):
+    failures = [reply(calls=[ToolCall(f"f{i}", "missing_tool", {})]) for i in range(5)]
+    provider = ScriptedProvider([*failures, reply("changed approach")])
+    app = build_application(Settings(tmp_path), provider)
+    ctx = execution(app, app.fork())
+
+    async def scenario():
+        ctx.emit("message", Message("user", "implement").to_dict())
+        await app.runner.registry.execute("task_plan", plan(), ctx)
+        initial = await delegate(app, ctx)
+        assert initial["result"]["status"] == "stopped" and initial["result"]["model_calls"] == 4
+        ctx.emit("message", Message("assistant", "try again").to_dict())
+        ctx.emit("capacity.continuation", {"instruction": "continue"})
+        same = await delegate(app, ctx)
+        assert same["result"]["status"] == "stopped" and same["result"]["model_calls"] == 0
+
+        ctx.emit("message", Message("user", "try another approach").to_dict())
+        resumed = await delegate(app, ctx)
+        assert resumed["result"]["status"] == "finished" and resumed["result"]["model_calls"] == 2
+        child = app.events(resumed["branch_id"])
+        resume = next(e for e in child if e.kind == "reliability.resumed")
+        assert resume.payload["previous_state"]["paused"] and resume.payload["source"] == "user_turn"
+        assert next(e for e in child if e.kind == "tool.returned").payload["executed"] is False
+        prompt = next(m.content for m in provider.requests[4] if m.role == "user")
+        payload = json.loads(prompt[prompt.index('{"original_requirements"'):])
+        assert payload["original_requirements"] == ["implement", "try another approach"]
+        checkpoint = payload["previous_child_checkpoints"][-1]
+        assert checkpoint["branch_id"] == same["branch_id"] and "recovery" not in checkpoint
+        assert checkpoint["state"].startswith("Recovery paused:") and checkpoint["next_steps"]
+        original = await app.runner.registry.execute(
+            "history_read", {"branch_id": same["branch_id"], "event_id": checkpoint["event_id"]},
+            execution(app, resumed["branch_id"]),
+        )
+        assert not original.is_error and '"recovery"' in original.content
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        app.close()
+
+
+def test_new_user_turn_discards_unpaused_child_timer(tmp_path):
+    app = build_application(Settings(tmp_path), ScriptedProvider([reply("partial"), reply("continued")]))
+    ctx = execution(app, app.fork())
+
+    async def scenario():
+        await app.runner.registry.execute("task_plan", plan(), ctx)
+        child = await delegate(app, ctx)
+        app._emit(child["branch_id"])("reliability.updated", {"started_at": 1, "output_tokens": 12345})
+        ctx.emit("message", Message("user", "resume").to_dict())
+        second = await delegate(app, ctx)
+        assert second["result"]["answer"] == "continued"
+        assert not second["working_state"]["recovery"]["started_at"]
+        assert not second["working_state"]["recovery"]["output_tokens"]
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        app.close()
+
+
+def test_same_turn_child_retry_preserves_first_unchanged_write(tmp_path):
+    (tmp_path / "api.js").write_bytes(b"unchanged")
+    save = reply(calls=[ToolCall("a", "file_write", {"path": "api.js", "text": "unchanged"})])
+    app = build_application(Settings(tmp_path), ScriptedProvider([save, reply("done"), save]))
+    ctx = execution(app, app.fork())
+
+    async def scenario():
+        await app.runner.registry.execute("task_plan", plan(), ctx)
+        first = await delegate(app, ctx)
+        assert first["result"]["status"] == "finished"
+        second = await delegate(app, ctx)
+        assert second["result"]["status"] == "stopped" and second["result"]["model_calls"] == 1
+        assert second["working_state"]["recovery"]["paused"]
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        app.close()
+
+
+def test_previous_attempt_access_scoped_to_visible_plan_and_task(tmp_path):
+    app = build_application(Settings(tmp_path), ScriptedProvider([reply("done")] * 5))
+    root = execution(app, app.fork())
+
+    async def scenario():
+        await app.runner.registry.execute("task_plan", plan(), root)
+        prior = await delegate(app, root)
+        fork = execution(app, app.fork(root.branch_id))
+        hidden = await delegate(app, root)
+        sibling = await delegate(app, fork, "consumer")
+        current = await delegate(app, fork)
+        ctx = execution(app, current["branch_id"])
+        for branch in [root.branch_id, fork.branch_id, sibling["branch_id"], hidden["branch_id"]]:
+            result = await app.runner.registry.execute("history_read", {"branch_id": branch}, ctx)
+            assert result.is_error
+        visible = await app.runner.registry.execute("history_read", {"branch_id": prior["branch_id"]}, ctx)
+        assert not visible.is_error and "run.ended" in visible.content
+
+        await app.runner.registry.execute("task_plan", plan(), fork)
+        new = await delegate(app, fork)
+        denied = await app.runner.registry.execute(
+            "history_read", {"branch_id": current["branch_id"]}, execution(app, new["branch_id"])
+        )
+        assert denied.is_error
 
     try:
         asyncio.run(scenario())

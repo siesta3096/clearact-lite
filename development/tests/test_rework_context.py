@@ -103,6 +103,55 @@ def test_visible_page_references_keep_cursor_diagnosis_and_full_history(tmp_path
         app.close()
 
 
+@pytest.mark.parametrize("name", ["file_read", "document_read"])
+def test_followup_keeps_old_page_references_without_hiding_its_own_first_read(tmp_path, name):
+    from clearact_lite.context.budget import fingerprint
+    from clearact_lite.tools.reading import read_page
+
+    app = build_application(Settings(tmp_path, context_tokens=49152))
+    try:
+        branch = app.fork()
+        emit = app._emit(branch)
+        builder = app.runner.context_builder
+        body = "资料" * 2500
+
+        def read(key):
+            call = ToolCall(key, name, {"path": "sample"})
+            emit("message", Message("assistant", tool_calls=(call,)).to_dict())
+            page = read_page(body, call.arguments, "sample", 6000, document=name == "document_read")
+            emit("tool.returned", {"call_id": key, **page.to_dict()})
+            return emit("message", Message("tool", page.content, tool_call_id=key).to_dict())
+
+        emit("message", Message("user", "Compare").to_dict())
+        first, second, third = read("a"), read("b"), read("c")
+        old, info = builder.build(app.events(branch), [])
+        projection = emit("context.projected", info)
+        reply_message = Message("assistant", "Ready")
+        measured = emit("model.returned", {
+            "context_event_id": projection.id, "response_message_hash": fingerprint(reply_message.to_dict()),
+            "usage": {"input_tokens": 6000, "output_tokens": 3},
+        })
+        emit("message", reply_message.to_dict())
+        emit("message", Message("user", "Continue").to_dict())
+        continued, current = prepare_context(builder, app.events(branch), [], emit, app.settings)
+        assert continued[:len(old)] == old
+        assert current["measurement_event_id"] == measured.id
+        assert not current.get("read_focus") and current["read_batch_chars"] == 0
+        assert current["page_references"] == [
+            {"message": event.id, "original": first.id} for event in (second, third)
+        ]
+        assert current["projection_utf8_bytes"] - info["projection_utf8_bytes"] < 1024
+        read("d")
+        fresh, meta = prepare_context(builder, app.events(branch), [], emit, app.settings)
+        assert meta["read_focus"] and body in fresh[-2].content
+        assert meta["page_references"] == current["page_references"]
+        assert sum(body in m.content for m in fresh) == 2
+        assert all(body in e.payload["content"] for e in (first, second, third))
+        validate_messages(fresh)
+    finally:
+        app.close()
+
+
 def index(messages):
     text = messages[0].content
     return json.loads(text[text.index('{"type": "archived_history_index'):])

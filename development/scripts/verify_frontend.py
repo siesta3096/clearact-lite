@@ -127,6 +127,62 @@ async def send(page, prompt):
     await expect(page.locator("#conversation")).to_be_visible()
 
 
+async def verify_drafts_while_running(root: Path, page):
+    goal = page.locator("#goal")
+    live = page.locator("#toggle-live")
+    attachments = page.locator("#attachment-list .attachment-pill")
+    branch = await page.locator(".topic.active").get_attribute("data-branch-id")
+    topic = page.locator(f'[data-branch-id="{branch}"]')
+    await page.locator("#new-topic").click()
+    await goal.fill("另一话题的草稿")
+    await expect(page.locator("#attach-files")).to_be_enabled()
+    await page.locator("#file-input").set_input_files(
+        {"name": "draft-only.txt", "mimeType": "text/plain", "buffer": b"unsent draft attachment"}
+    )
+    await expect(attachments).to_contain_text("draft-only.txt")
+    await topic.click()
+    await expect(goal).to_have_value("")
+    await expect(attachments).to_have_count(0)
+    async with page.expect_request(lambda req: req.url.endswith("/api/runs")) as request:
+        await send(page, "等待停止")
+    assert (await request.value).post_data_json["attachment_ids"] == []
+    await expect(page.locator("#stage")).to_be_visible()
+    await expect(page.locator("#send")).to_be_disabled()
+    await expect(page.locator("#live-message")).to_be_hidden()
+    await live.click()
+    await expect(page.locator("#live-output")).to_be_visible()
+    await expect(page.locator("#live-output")).to_contain_text("正在等待用户停止")
+    await live.click()
+    await goal.fill("运行中的草稿")
+    await page.locator("#new-topic").click()
+    await expect(goal).to_have_value("另一话题的草稿")
+    await expect(attachments).to_contain_text("draft-only.txt")
+    await goal.fill("修改后的另一份草稿")
+    await expect(live).to_have_text("查看任务")
+    await expect(page.locator("#live-message")).to_be_hidden()
+    await page.screenshot(path=str(root / "draft-other-topic.png"))
+    await live.click()
+    await expect(live).to_have_text("实时输出")
+    await expect(topic).to_have_class(re.compile(r"\bactive\b"))
+    await expect(goal).to_have_value("运行中的草稿")
+    await expect(attachments).to_have_count(0)
+    await live.click()
+    await expect(page.locator("#live-output")).to_be_visible()
+    await expect(page.locator("#live-output")).to_contain_text("正在等待用户停止")
+    await page.screenshot(path=str(root / "draft-task-return.png"))
+    await page.locator("#stop-run").click()
+    await wait_finished(page)
+    await expect(page.locator("#run-summary")).to_contain_text("已停止")
+    await expect(page.locator("#live-message")).to_be_hidden()
+    await expect(goal).to_have_value("运行中的草稿")
+    await page.locator("#new-topic").click()
+    await expect(goal).to_have_value("修改后的另一份草稿")
+    await expect(attachments).to_contain_text("draft-only.txt")
+    await topic.click()
+    await expect(goal).to_have_value("运行中的草稿")
+    await expect(attachments).to_have_count(0)
+
+
 async def verify_scripted(root: Path, browser):
     workspace = root / "scripted-workspace"
     config = root / "scripted-settings.json"
@@ -271,12 +327,8 @@ async def verify_scripted(root: Path, browser):
                 }""", missed_prompt)
             await expect(page.get_by_text(missed_prompt, exact=True)).to_be_visible()
             result["checks"].append("stream_reconnect_catches_up_missed_events")
-            await send(page, "等待停止")
-            await expect(page.locator("#stage")).to_be_visible()
-            await page.locator("#stop-run").click()
-            await wait_finished(page)
-            await expect(page.locator("#run-summary")).to_contain_text("已停止")
-            result["checks"].append("user_stop")
+            await verify_drafts_while_running(root, page)
+            result["checks"].extend(["draft_and_upload_isolation", "return_to_live_task", "user_stop"])
             await page.locator("#theme-toggle").click()
             await expect(page.locator("html")).to_have_attribute("data-theme", "dark")
             await page.screenshot(path=str(root / "desktop-dark.png"))
@@ -311,6 +363,128 @@ async def verify_scripted(root: Path, browser):
         finally:
             (root / "scripted-ui.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
             await context.close()
+
+
+async def verify_restored_deliveries(root: Path, browser):
+    """A fork has its own restore journal but shares files with its parent and delegated worker."""
+
+    class Provider(BrowserTestProvider):
+        async def complete(self, messages, tools, on_delta):
+            last = max(i for i, message in enumerate(messages) if message.role == "user")
+            prompt = messages[last].content
+            if not any(tool.name == "task_plan" for tool in tools):
+                actions = [("file_write", {"path": "result.txt", "text": "子任务内容"})]
+            elif "委派修改" in prompt:
+                task = {
+                    "id": "edit", "instruction": "修改内容", "tools": ["file_write"],
+                    "files": [{"path": "result.txt", "purpose": "正文"}],
+                }
+                actions = [("task_plan", {"interfaces": "", "tasks": [task]}), ("agent_task", {"task_id": "edit"})]
+            elif "单独登记" in prompt:
+                actions = [("artifact_register", {"path": "result.txt"})]
+            else:
+                return await super().complete(messages, tools, on_delta)
+            step = sum(m.role == "tool" for m in messages[last:])
+            if step >= len(actions):
+                return ModelReply(Message("assistant", "已处理"), "stop", Usage(10, 2))
+            call = ToolCall(uuid4().hex, *actions[step])
+            return ModelReply(Message("assistant", tool_calls=(call,)), "tool_calls", Usage(10, 2))
+
+    workspace = root / "delivery-workspace"
+    settings = Settings(workspace)
+    app = create_app(settings, root / "delivery-settings.json", lambda _: Provider())
+    result = {
+        "provider": "scripted_protocol_test_double",
+        "context_tokens": settings.context_tokens,
+        "max_output_tokens": settings.max_output_tokens,
+        "passed": False,
+        "checks": [],
+        "page_errors": [],
+    }
+    async with LocalServer(app) as server:
+        page = await browser.new_page(viewport={"width": 1440, "height": 960}, accept_downloads=True)
+        page.on("pageerror", lambda error: result["page_errors"].append(str(error)))
+        download = page.locator(".delivery button")
+
+        async def history(branch):
+            return await page.evaluate("b => api('/api/branches/' + b + '/updates')", branch)
+
+        async def restore(event, branch):
+            record = page.locator(f"#change-records details[data-event-id='{event['id']}']")
+            await record.locator("summary").click()
+            async with page.expect_request(lambda req: req.url.endswith("/restore")) as sent:
+                await record.locator(".restore-button").click()
+            assert urlsplit((await sent.value).url).path == f"/api/branches/{branch}/restore"
+            await expect(page.locator("#notice")).to_contain_text("已恢复文件")
+
+        try:
+            await page.goto(server.url)
+            await expect(page.locator("#connection span")).to_have_text("本地网关已连接")
+            await send(page, "创建文件并交付")
+            await wait_finished(page)
+            await expect(download).to_be_enabled()
+            parent = await page.locator(".topic.active").get_attribute("data-branch-id")
+            original = await history(parent)
+            initial = next(e for e in original["events"] if e["kind"] == "file.written")
+            await page.locator("#inspector-toggle").click()
+            await page.locator("#fork-topic").click()
+            await expect(page.locator("#topic-subtitle")).to_contain_text("历史分支")
+            fork = await page.locator(".topic.active").get_attribute("data-branch-id")
+            assert fork != parent
+            await send(page, "委派修改")
+            await wait_finished(page)
+            await expect(download).to_be_disabled()
+            await expect(page.locator(".delivery")).to_contain_text("当前版本未登记")
+            child = next(e for e in (await history(fork))["child_changes"] if e["kind"] == "file.written")
+            assert (workspace / "result.txt").read_text(encoding="utf-8") == "子任务内容"
+            result["checks"].append("worker_edit_disables_inherited_download")
+            await send(page, "单独登记")
+            await wait_finished(page)
+            await expect(download).to_be_enabled()
+            await page.reload()
+            await page.locator(f'[data-branch-id="{fork}"]').click()
+            await expect(download).to_be_enabled()
+            await expect(page.locator(".delivery")).to_contain_text(child["payload"]["after_hash"][:10])
+            result["checks"].append("later_registration_wins_after_reload")
+            if not await page.locator("#inspector").is_visible():
+                await page.locator("#inspector-toggle").click()
+            await page.locator("#tab-changes").click()
+            await restore(child, child["branch_id"])
+            await expect(page.locator(".delivery")).to_contain_text(initial["payload"]["after_hash"][:10])
+            async with page.expect_download() as saved:
+                await download.click()
+            await (await saved.value).save_as(root / "restored-result.txt")
+            assert (root / "restored-result.txt").read_text(encoding="utf-8") == "初始内容"
+            result["checks"].append("worker_restore_downloads_earlier_registered_version")
+            await restore(initial, fork)
+            await expect(download).to_be_disabled()
+            await expect(page.locator(".delivery")).to_contain_text("已撤销文件创建")
+            assert not (workspace / "result.txt").exists()
+            assert await history(parent) == original
+            updated = await history(fork)
+            for key, owner in [("events", fork), ("child_changes", child["branch_id"])]:
+                restored = [e["branch_id"] for e in updated[key] if e["kind"] == "file.restored"]
+                assert restored == [owner]
+            result["checks"].append("worker_and_fork_journals_preserve_parent")
+            await page.reload()
+            await page.locator(f'[data-branch-id="{fork}"]').click()
+            await expect(download).to_be_disabled()
+            await page.screenshot(path=str(root / "delivery-withdrawn.png"))
+            result["checks"].append("withdrawn_after_reload")
+            await send(page, "创建文件并交付")
+            await wait_finished(page)
+            await expect(page.locator("#run-summary")).to_contain_text("本轮已结束")
+            await expect(download).to_be_enabled()
+            result["checks"].append("recreated_file_available_after_restore")
+            assert not result["page_errors"]
+            result["passed"] = True
+        except BaseException as exc:
+            result["error"] = f"{type(exc).__name__}: {exc}"
+            await page.screenshot(path=str(root / "delivery-failure.png"))
+            raise
+        finally:
+            (root / "deliveries.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+            await page.close()
 
 
 async def verify_real(root: Path, browser, reference: Path | None):
@@ -418,6 +592,7 @@ async def main():
                 await verify_real(root, browser, args.reference_config)
             else:
                 await verify_scripted(root, browser)
+                await verify_restored_deliveries(root, browser)
         finally:
             await browser.close()
     print("UI_CHECKS: passed", flush=True)

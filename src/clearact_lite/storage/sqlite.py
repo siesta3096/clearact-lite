@@ -1,11 +1,14 @@
 import json
 import sqlite3
 from datetime import UTC, datetime
+from functools import cache
 from pathlib import Path
 from uuid import uuid4
 
 from clearact_lite.core.contracts import SCHEMA_VERSION, BranchInfo, Event, Message, validate_messages
 from clearact_lite.core.errors import ProtocolError
+
+_MAX_EVENT_ID = 2**63 - 1
 
 
 class SQLiteStore:
@@ -62,7 +65,11 @@ class SQLiteStore:
         kinds: tuple[str, ...] | None = None,
     ) -> list[Event]:
         parent, cutoff = self._branch(branch_id)
-        if kinds == () or (through_event is not None and through_event <= after_event):
+        # Intersect (after, through] with positive SQLite row IDs before binding integers.
+        after_event = max(0, after_event)
+        if through_event is not None:
+            through_event = min(through_event, _MAX_EVENT_ID)
+        if kinds == () or after_event >= _MAX_EVENT_ID or (through_event is not None and through_event <= after_event):
             return []
         inherited = []
         if parent is not None and cutoff > after_event:
@@ -110,24 +117,44 @@ class SQLiteStore:
         self.connection.close()
 
     def branches(self) -> list[BranchInfo]:
-        rows = self.connection.execute("SELECT id, parent FROM branches ORDER BY rowid DESC").fetchall()
+        rows = self.connection.execute("SELECT id, parent, cutoff FROM branches ORDER BY rowid DESC").fetchall()
+        parents = {branch: (parent, cutoff) for branch, parent, cutoff in rows}
+        through = self.latest_event_id()
+
+        @cache
+        def segment(branch: str, end: int):
+            # Forks often share the same prefix. Only reuse it inside this listing.
+            first, status, updated = self.connection.execute(
+                """
+                SELECT
+                    (SELECT payload FROM events
+                     WHERE branch=?1 AND id<=?2 AND kind='message' AND json_extract(payload, '$.role')='user'
+                     ORDER BY id LIMIT 1),
+                    (SELECT CASE kind WHEN 'run.started' THEN 'interrupted' ELSE json_extract(payload, '$.status') END
+                     FROM events WHERE branch=?1 AND id<=?2 AND kind IN ('run.started','run.ended')
+                     ORDER BY id DESC LIMIT 1),
+                    (SELECT created FROM events WHERE branch=?1 AND id<=?2 ORDER BY id DESC LIMIT 1)
+                """,
+                (branch, end),
+            ).fetchone()
+            # SQLite substr() truncates embedded NULs. Preserve the original Python title semantics.
+            return json.loads(first)["content"][:64] if first else None, status, updated
+
         result = []
-        for branch_id, parent in rows:
-            events = self.events(branch_id)
-            users = [e for e in events if e.kind == "message" and e.payload["role"] == "user"]
-            ends = [e for e in events if e.kind == "run.ended"]
-            last_start = max((e.id for e in events if e.kind == "run.started"), default=0)
-            last_end = ends[-1].id if ends else 0
-            status = ends[-1].payload["status"] if ends else "ready"
-            if last_start > last_end:
-                status = "interrupted"
+        for branch_id, parent, _ in rows:
+            current, end = branch_id, through
+            title = status = updated = None
+            # The oldest visible user sets the title. The newest run and event set status and time.
+            while current is not None and end:
+                first_user, last_run, last_time = segment(current, end)
+                if first_user is not None:
+                    title = first_user
+                status = status or last_run
+                updated = updated or last_time
+                current, cutoff = parents[current]
+                if current is not None:
+                    end = min(end, cutoff)
             result.append(
-                BranchInfo(
-                    branch_id,
-                    parent,
-                    users[0].payload["content"][:64] if users else "新话题",
-                    status,
-                    events[-1].created_at if events else None,
-                )
+                BranchInfo(branch_id, parent, "新话题" if title is None else title, status or "ready", updated)
             )
         return sorted(result, key=lambda b: b.updated_at or "", reverse=True)

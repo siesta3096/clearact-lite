@@ -169,7 +169,11 @@ async def pause_ui(root):
         await page.reload()
         await expect(pause).to_have_count(1)
         await expect(pause).to_be_in_viewport(ratio=0.95)
-        await expect(page.locator(".message-tools summary").filter(has_text="浏览文件夹（未执行）")).to_have_count(2)
+        activity = page.locator("#messages .message-tools")
+        await expect(activity).to_have_count(1)
+        await expect(activity.locator("> summary")).to_contain_text("2 次未执行")
+        await activity.locator("> summary").click()
+        await expect(activity.locator("summary").filter(has_text="浏览文件夹（未执行）")).to_have_count(2)
         await page.screenshot(path=str(folder / "pause.png"))
         await browser.close()
     return {"passed": True, "mode": "Edge with scripted redirects, no model"}

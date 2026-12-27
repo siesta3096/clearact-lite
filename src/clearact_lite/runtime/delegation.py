@@ -5,7 +5,15 @@ from dataclasses import asdict
 
 from clearact_lite.context.builder import ContextBuilder
 from clearact_lite.context.compaction import tool_facts
-from clearact_lite.core.contracts import Event, HandoffFile, InterfaceContract, TaskHandoff, TaskPlan, ToolResult
+from clearact_lite.core.contracts import (
+    Event,
+    HandoffFile,
+    InterfaceContract,
+    RecoveryState,
+    TaskHandoff,
+    TaskPlan,
+    ToolResult,
+)
 from clearact_lite.runtime.reliability import state_from_events
 from clearact_lite.runtime.runner import ExecutionContext, Runner
 from clearact_lite.storage.snapshots import digest, workspace_path
@@ -30,6 +38,32 @@ def report_excerpt(text):
     if len(text) <= 1600:
         return text
     return text[:1000] + "\n[Report middle omitted; full text at report_event_id]\n" + text[-500:]
+
+
+def previous_work(context, branches, new_user_turn, emit):
+    """Resume the last attempt's budget and expose at most three checkpoint references."""
+    checkpoints = []
+    for index, branch in enumerate(reversed(branches)):
+        kinds = ("task.checkpoint", "reliability.updated") if index == 0 else ("task.checkpoint",)
+        events = context.store.events(branch, kinds=kinds)
+        if index == 0:
+            state = state_from_events(events)
+            if new_user_turn:
+                # The fresh child branch has no previous run. Only a real parent message can
+                # reopen its diagnosis budget; deterministic failures keep their signatures.
+                if state.paused or state.started_at:
+                    source = "user_inputs" if context.input_files else "user_turn"
+                    emit("reliability.resumed", {"previous_state": asdict(state), "source": source})
+                state = RecoveryState(failures=state.failures)
+            if state != RecoveryState():
+                emit("reliability.updated", asdict(state))
+        for event in reversed(events):
+            if event.kind == "task.checkpoint":
+                data = {k: v for k, v in event.payload.items() if k != "recovery"}
+                checkpoints.append({**data, "branch_id": branch, "event_id": event.id})
+                if len(checkpoints) == 3:
+                    return checkpoints[::-1]
+    return checkpoints[::-1]
 
 
 def browser_observations(events: list[Event]) -> list[dict]:
@@ -133,7 +167,9 @@ class DelegationManager:
         }
 
     async def execute(self, task_id, context):
-        events = context.store.events(context.branch_id)
+        events = context.store.events(
+            context.branch_id, kinds=("message", "task.plan", "agent.started", "agent.finished")
+        )
         plans = [e for e in events if e.kind == "task.plan"]
         if not plans:
             raise ValueError("Use task_plan before agent_task")
@@ -222,6 +258,14 @@ class DelegationManager:
                 )
             return event
 
+        requirements = [e for e in events if e.kind == "message" and e.payload["role"] == "user"]
+        previous = [
+            e for e in events
+            if e.kind == "agent.started" and e.payload["task_id"] == task_id
+            and e.payload["plan_event_id"] == plan_event.id
+        ]
+        prior_branches = [e.payload["branch_id"] for e in previous]
+        new_user_turn = bool(previous and requirements and requirements[-1].id > previous[-1].id)
         emit(
             "agent.identity",
             {"parent_branch_id": context.branch_id, "task_id": task_id, "plan_event_id": plan_event.id},
@@ -231,7 +275,7 @@ class DelegationManager:
             {
                 "plan_event_id": plan_event.id,
                 "task": asdict(task),
-                "handoff_branches": [h["branch_id"] for h in handoffs + related],
+                "handoff_branches": [h["branch_id"] for h in handoffs + related] + prior_branches,
                 "effective_tools": sorted(tool.spec.name for tool in tools),
             },
         )
@@ -254,18 +298,7 @@ class DelegationManager:
             settings.run_timeout_seconds,
             settings,
         )
-        requirements = [e.payload["content"] for e in events if e.kind == "message" and e.payload["role"] == "user"]
-        previous = [
-            e
-            for e in events
-            if e.kind == "agent.started"
-            and e.payload["task_id"] == task_id
-            and e.payload["plan_event_id"] == plan_event.id
-        ]
-        if previous:
-            prior_state = state_from_events(context.store.events(previous[-1].payload["branch_id"]))
-            if prior_state.started_at:
-                emit("reliability.updated", asdict(prior_state))
+        prior_checkpoints = previous_work(context, prior_branches, new_user_turn, emit)
         prompt = (
             "You are a delegated child worker with an independent history. The parent's original requirements "
             "are chronological. The last entry is the current request and supersedes conflicting earlier steps. "
@@ -286,7 +319,7 @@ class DelegationManager:
             "The parent will integrate; a normal finish is not independent acceptance.\n"
             + json.dumps(
                 {
-                    "original_requirements": requirements,
+                    "original_requirements": [e.payload["content"] for e in requirements],
                     "shared_interfaces": plan.interfaces,
                     "planned_contracts": [
                         asdict(c) for c in plan.contracts if c.provider_task == task_id or task_id in c.consumers
@@ -297,13 +330,8 @@ class DelegationManager:
                     ],
                     "dependency_handoffs": handoffs,
                     "related_handoffs": related,
-                    "previous_child_branches": [e.payload["branch_id"] for e in previous],
-                    "previous_child_checkpoints": [
-                        event.payload
-                        for old in previous
-                        for event in context.store.events(old.payload["branch_id"])
-                        if event.kind == "task.checkpoint"
-                    ][-3:],
+                    "previous_child_branches": prior_branches,
+                    "previous_child_checkpoints": prior_checkpoints,
                 },
                 ensure_ascii=False,
             )

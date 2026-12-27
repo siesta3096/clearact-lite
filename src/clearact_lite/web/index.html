@@ -6,6 +6,7 @@
   <meta name="clearact-token" content="__TOKEN__">
   <title>ClearAct Lite · 本地工作台</title>
   <link rel="stylesheet" href="/assets/style.css">
+  <script src="/assets/conversation.js" defer></script>
   <script src="/assets/app.js" defer></script>
 </head>
 <body>
@@ -43,13 +44,17 @@
         </section>
         <section id="conversation" class="conversation hidden" aria-label="任务对话">
           <div id="messages"></div>
-          <article id="live-message" class="message assistant hidden"><div class="avatar" aria-hidden="true">✦</div><div class="message-body"><div class="message-label">ClearAct <span class="typing">正在输出</span></div><div id="live-output" class="message-text"></div></div></article>
           <div id="run-summary" class="run-summary hidden"></div>
           <div id="deliveries" class="deliveries"></div>
         </section>
       </div>
       <div class="composer-wrap">
-        <div id="stage" class="stage hidden" role="status" aria-live="polite"><span class="stage-dot"></span><span id="stage-label">准备运行</span><button id="stop-run" type="button">■ 停止运行</button></div>
+        <div id="live-message" class="hidden"><div id="live-output" tabindex="0" aria-label="当前模型输出"></div></div>
+        <div id="stage" class="stage hidden">
+          <span class="stage-dot"></span><span id="stage-label" role="status">正在处理</span>
+          <button id="toggle-live" type="button" aria-controls="live-message" aria-expanded="false">实时输出</button>
+          <button id="stop-run" type="button">■ 停止运行</button>
+        </div>
         <form id="run-form" class="composer">
           <div id="attachment-list" class="attachment-list hidden" aria-label="本轮附件"></div>
           <label class="sr-only" for="goal">任务要求</label>

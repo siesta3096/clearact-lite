@@ -62,6 +62,26 @@ def tool_facts(events: list[Event]) -> list[dict]:
     ]
 
 
+def child_index(event: Event, current_turn: int) -> dict:
+    """Keep active evidence inline. Older child journals stay addressable by event and branch."""
+    data = event.payload
+    if event.id >= current_turn:
+        return {"event_id": event.id, **data}
+    result = data.get("result", {})
+    handoff = data.get("handoff", {})
+    return {
+        "event_id": event.id,
+        "task_id": data.get("task_id"),
+        "branch_id": data.get("branch_id"),
+        "plan_event_id": data.get("plan_event_id"),
+        "report_event_id": handoff.get("report_event_id"),
+        "handoff_event_id": handoff.get("event_id"),
+        "result": {k: result[k] for k in ("status", "answer", "error") if k in result},
+        "files": data.get("files", []),
+        "acceptance": data.get("acceptance"),
+    }
+
+
 def memory_index(events: list[Event], cutoff: int, retained_ids=(), *, turn: TurnView | None = None) -> str:
     turn = turn or TurnView.from_events(events)
     input_boundary = turn.input_boundary
@@ -104,12 +124,28 @@ def memory_index(events: list[Event], cutoff: int, retained_ids=(), *, turn: Tur
         and e.id not in retained_ids
         and e.payload["role"] in {"assistant", "tool"}
     ]
+    facts, earlier_results = [], {}
+    for fact in tool_facts(active):
+        if fact["call_event_id"] in retained_ids or fact["call_event_id"] > cutoff:
+            continue
+        if fact["call_event_id"] < decision_start:
+            earlier_results.setdefault(fact["name"], []).append(fact["result_event_id"])
+        else:
+            facts.append(fact)
+    # Do not quote a successful receipt twice. A batch may contain both failures and
+    # successes, so associate the exact result event with its call, not the batch ID.
+    fact_ids = {f["result_event_id"] for f in facts}
+    covered = {e.payload["call_id"] for e in active if e.kind == "tool.returned" and e.id in fact_ids}
     receipts = []
     for event in archived[-12:]:
         if event.id < decision_start:
             continue
         message = Message.from_dict(event.payload)
+        if message.role == "tool" and message.tool_call_id in covered:
+            continue
         if message.tool_calls:
+            if not message.content and all(c.id in covered for c in message.tool_calls):
+                continue
             receipts.append(
                 {
                     "event_id": event.id,
@@ -142,14 +178,6 @@ def memory_index(events: list[Event], cutoff: int, retained_ids=(), *, turn: Tur
             k: v for k, v in recovery_view["failures"].items() if v.get("result_event_id", 0) >= decision_start
         }
     handoffs = [e for e in active if e.kind == "task.handoff"]
-    facts, earlier_results = [], {}
-    for fact in tool_facts(active):
-        if fact["call_event_id"] in retained_ids:
-            continue
-        if fact["call_event_id"] < decision_start:
-            earlier_results.setdefault(fact["name"], []).append(fact["result_event_id"])
-        else:
-            facts.append(fact)
     index = {
         "type": "archived_history_index_not_original_dialogue",
         "archived_through": cutoff,
@@ -162,7 +190,7 @@ def memory_index(events: list[Event], cutoff: int, retained_ids=(), *, turn: Tur
         "latest_file_tail": latest_tail,
         "assigned_increment": assignments[-1].payload if assignments else None,
         "plan": plans[-1].payload if plans else None,
-        "child_results": [{"event_id": e.id, **e.payload} for e in children[-12:]],
+        "child_results": [child_index(e, turn.current) for e in children[-12:]],
         "recent_task_handoffs": [
             {"event_id": e.id, **TaskHandoff.from_dict(e.payload).context_view()} for e in handoffs[-3:]
         ],
@@ -262,6 +290,15 @@ def prepare_context(builder, events, tools, emit, settings):
             projected, after = builder.build([*events, draft], tools, enforce_limit=False)
             return point, projected, after
 
+        def improves(after):
+            # A shorter archive can lose the measured prefix and cost more under the
+            # byte bound. Never persist a projection that worsens or still cannot fit.
+            return (
+                after["unmeasured_byte_bound"] < info["unmeasured_byte_bound"]
+                and after["estimated_input_tokens"] < info["estimated_input_tokens"]
+                and after["estimated_input_tokens"] <= after["input_allowance"]
+            )
+
         chosen = None
         # Keep whole input transactions, newest first. Try all once, then halve the range
         # to bound projection work even with hundreds of pages. Older text stays addressable.
@@ -272,10 +309,7 @@ def prepare_context(builder, events, tools, emit, settings):
                 break
             trial = project(candidates[-1], keep)
             after = trial[2]
-            if (
-                after["estimated_occupancy"] < settings.compact_threshold
-                and after["unmeasured_byte_bound"] < info["unmeasured_byte_bound"]
-            ):
+            if after["estimated_occupancy"] < settings.compact_threshold and improves(after):
                 protected, chosen = keep, trial
                 if after["estimated_occupancy"] > settings.compact_target:
                     candidates = []
@@ -283,7 +317,7 @@ def prepare_context(builder, events, tools, emit, settings):
             count //= 2
         for point in candidates:
             _, projected, after = project(point, protected)
-            if after["unmeasured_byte_bound"] < info["unmeasured_byte_bound"] and (
+            if improves(after) and (
                 chosen is None or after["estimated_input_tokens"] < chosen[2]["estimated_input_tokens"]
                 or after["estimated_occupancy"] <= settings.compact_target
             ):

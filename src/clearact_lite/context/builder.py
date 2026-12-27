@@ -86,12 +86,17 @@ class ContextBuilder:
                 continue
             if message.image and event.id != latest_view:
                 message = replace(message, image=None)
-            if message.role == "assistant":
+            # Rebuild each turn's references from its visible pages. A new request must
+            # neither expand earlier duplicates nor borrow the first read from a prior turn.
+            if message.role == "user":
+                visible_pages.clear()
+                read_calls.clear()
+            elif message.role == "assistant":
                 read_calls = {
                     c.id for c in message.tool_calls if c.name in {"file_read", "document_read"}
                 }
             receipt = paged.get(message.tool_call_id) if message.role == "tool" else None
-            if receipt and event.id > turn.current and message.tool_call_id in read_calls:
+            if receipt and message.tool_call_id in read_calls:
                 span = receipt["read_span"]
                 body = receipt.get("content", "")
                 key = (span["source"], span["version"], span["start"], span["end"], body)
@@ -104,7 +109,8 @@ class ContextBuilder:
                             references.append({"message": event.id, "original": original})
                     else:
                         visible_pages[key] = event.id
-                        read_batch_chars += span["end"] - span["start"]
+                        if event.id > turn.current:
+                            read_batch_chars += span["end"] - span["start"]
             else:
                 read_batch_chars = 0
             if (

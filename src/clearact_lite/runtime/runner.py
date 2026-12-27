@@ -1,5 +1,6 @@
 import asyncio
 import time
+from copy import deepcopy
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -90,6 +91,13 @@ class Runner:
         child_calls, child_usages = 0, []
         answer, error, status = "", None, "finished"
         events = context.store.events(context.branch_id)
+
+        def refresh_history() -> None:
+            # The journal is append-only. Use the last visible event, never the workspace's
+            # latest ID: a tool or child may have appended events outside this runner.
+            last = events[-1].id if events else 0
+            events.extend(context.store.events(context.branch_id, after_event=last))
+
         validate_messages([Message.from_dict(e.payload) for e in events if e.kind == "message"])
         if not any(e.kind == "message" for e in events):
             context.emit(
@@ -111,9 +119,10 @@ class Runner:
             async with asyncio.timeout(self.timeout_seconds):
                 while True:
                     recovery.budget()
+                    refresh_history()
                     messages, info = prepare_context(
                         self.context_builder,
-                        context.store.events(context.branch_id),
+                        events,
                         self.registry.specs(),
                         context.emit,
                         self.settings,
@@ -131,7 +140,10 @@ class Runner:
                             except Exception as exc:
                                 context.emit("observer.failed", {"type": type(exc).__name__})
 
-                    reply = await self.provider.complete(messages, self.registry.specs(), delta)
+                    # Tool arguments are mutable even in frozen messages. Keep adapters
+                    # from changing the retained journal through their request objects.
+                    request = [deepcopy(m) if m.tool_calls else m for m in messages]
+                    reply = await self.provider.complete(request, self.registry.specs(), delta)
                     usages.append(reply.usage)
                     recovery.model_returned(reply)
                     context.emit(
@@ -170,12 +182,9 @@ class Runner:
                     if reply.finish_reason not in {"stop", "tool_calls"}:
                         raise ProtocolError(f"Unexpected finish reason: {reply.finish_reason}")
                     # Validate a whole transaction before any side effects.
+                    refresh_history()
                     validate_messages(
-                        [
-                            Message.from_dict(e.payload)
-                            for e in context.store.events(context.branch_id)
-                            if e.kind == "message"
-                        ]
+                        [Message.from_dict(e.payload) for e in events if e.kind == "message"]
                         + [reply.message]
                         + [Message("tool", tool_call_id=call.id) for call in reply.message.tool_calls]
                     )
@@ -279,11 +288,10 @@ class Runner:
                 ).to_dict(),
             )
 
-        for event in context.store.events(context.branch_id):
-            if event.id > run_start.id and event.kind == "agent.finished":
-                child = event.payload["result"]
-                child_calls += child["model_calls"]
-                child_usages.append(Usage(**child["usage"]))
+        for event in context.store.events(context.branch_id, after_event=run_start.id, kinds=("agent.finished",)):
+            child = event.payload["result"]
+            child_calls += child["model_calls"]
+            child_usages.append(Usage(**child["usage"]))
 
         def total(field: str) -> int | None:
             values = [getattr(u, field) for u in [*usages, *child_usages]]

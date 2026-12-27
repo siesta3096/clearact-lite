@@ -20,22 +20,23 @@ function renderAttachments() {
 }
 
 async function uploadFiles(files) {
-  if (!ui.state || running() || ui.uploading) { notice("请先停止或等待任务结束，再上传文件。"); return; }
+  if (!ui.state || running() || ui.busy || ui.uploading) { notice("请先停止或等待任务结束，再上传文件。"); return; }
+  const attachments = ui.attachments;
   ui.uploading = true;
   setButtons();
   try {
     for (const file of files) {
       if (file.size > ui.state.upload_limit_bytes) throw new Error(`${file.name} 超过当前 ${ui.state.upload_limit_bytes / 1024 / 1024} MB 上传上限`);
-      notice(`正在上传 ${file.name}…`);
+      if (ui.attachments === attachments) notice(`正在上传 ${file.name}…`);
       const form = new FormData();
       form.append("file", file);
       const response = await fetch("/api/uploads", { method: "POST", headers: { "X-ClearAct-Token": token }, body: form });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || "上传未完成");
-      ui.attachments.push(result.file);
-      renderAttachments();
+      attachments.push(result.file);
+      if (ui.attachments === attachments) renderAttachments();
     }
-    notice("附件已保存。描述任务后发送，模型会按需读取。");
+    if (ui.attachments === attachments) notice("附件已保存。描述任务后发送，模型会按需读取。");
   } catch (error) { showError(error); }
   finally { ui.uploading = false; setButtons(); $("#file-input").value = ""; }
 }
